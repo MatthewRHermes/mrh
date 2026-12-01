@@ -554,7 +554,9 @@ class dmet:
                 mol.build ()
                 self.lasci_log = mol.stdout
             frozen = np.arange (ncore, sum(ncas_sub)+ncore, dtype=np.int32) if self.oldLASSCF else None
-            self.las = laspscf.LASPSCF (self.ints._scf, ncas_sub, nelecas_sub, spin_sub=spin_sub, wfnsym_sub=wfnsym_sub, frozen=frozen)
+            # wfnsym_sub only exists for the symmetry-adapted class
+            sym_kwargs = {'wfnsym_sub': wfnsym_sub} if self.ints._scf.mol.symmetry else {}
+            self.las = laspscf.LASPSCF (self.ints._scf, ncas_sub, nelecas_sub, spin_sub=spin_sub, frozen=frozen, **sym_kwargs)
             self.las.conv_tol_grad = self.conv_tol_grad
             print ("Time preparing LASPSCF object: {:.8f} wall, {:.8f} clock".format (time.time () - w0, time.process_time () - t0))
 
