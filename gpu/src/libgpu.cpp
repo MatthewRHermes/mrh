@@ -145,6 +145,17 @@ void libgpu_compute_get_jk(void * ptr,
 
 /* ---------------------------------------------------------------------- */
 
+int libgpu_compute_get_jk_cached(void * ptr,
+				 int blksize, int naoaux, int nao, int nset,
+				 py::array_t<double> dmtril, py::list & dms,
+				 int with_k, size_t addr_dfobj, int with_j)
+{
+  LIBGPU_DEVICE(ptr)
+  return dev->get_jk_cached(blksize, naoaux, nao, nset, dmtril, dms, with_k, addr_dfobj, with_j);
+}
+
+/* ---------------------------------------------------------------------- */
+
 void libgpu_pull_get_jk(void * ptr, py::array_t<double> vj, py::array_t<double> vk, int nao, int nset, int with_k, int with_j)
 { 
   LIBGPU_DEVICE(ptr)

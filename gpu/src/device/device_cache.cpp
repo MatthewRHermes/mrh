@@ -147,6 +147,29 @@ void DeviceCache::get_dfobj_status(size_t addr_dfobj, py::array_t<int> _arg)
 
 /* ---------------------------------------------------------------------- */
 
+// C++ twin of gpu4mrh.df.df_jk._cached_block_naux: the device cache can supply all blocks
+// of dfobj.loop(blksize) (no host data needed) iff no refresh is pending, the dfobj has exactly
+// as many cached blocks as the partition, and each block has the partition's shape.
+bool DeviceCache::dfobj_cached(size_t addr_dfobj, const std::vector<int> & block_naux, int nao_pair)
+{
+  if(update_dfobj) return false;
+
+  int nblk = 0;
+  for(int i=0; i<eri_addr.size(); ++i) if(eri_addr[i] == addr_dfobj) nblk++;
+  if(nblk != (int) block_naux.size()) return false;
+
+  for(int count=0; count<nblk; ++count) {
+    int id = find_eri(addr_dfobj, count);
+    if(id < 0) return false;
+    if(eri_extra[id * _ERI_CACHE_EXTRA] != block_naux[count]) return false;
+    if(eri_extra[id * _ERI_CACHE_EXTRA + 1] != nao_pair) return false;
+  }
+
+  return true;
+}
+
+/* ---------------------------------------------------------------------- */
+
 int * DeviceCache::dd_fetch_pumap(my_device_data * dd, int size_pumap_, int type_pumap)
 {
   // search if pack/unpack map already created

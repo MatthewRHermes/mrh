@@ -41,6 +41,8 @@ extern "C"
 			     int, int, size_t, int);
   
   void libgpu_pull_get_jk(void *, py::array_t<double>, py::array_t<double>, int, int, int, int);
+  int libgpu_compute_get_jk_cached(void *, int, int, int, int,
+                                   py::array_t<double>, py::list &, int, size_t, int);
   
   //AO2MO
   void libgpu_push_mo_coeff(void *, 
@@ -245,6 +247,7 @@ PYBIND11_MODULE(libgpu, m) {
   m.def("compute_get_jk", &libgpu_compute_get_jk, "pyscf/df/df_jk.py::get_jk()");
   m.def("init_get_jk", &libgpu_init_get_jk, "alloc for get_jk()");
   m.def("pull_get_jk", &libgpu_pull_get_jk, "retrieve vj & vk from get_jk()");
+  m.def("compute_get_jk_cached", &libgpu_compute_get_jk_cached, "pyscf/df/df_jk.py::get_jk(): all DF blocks from the device cache in one call; returns # blocks or -1 (not all cached, nothing launched)");
   
   m.def("set_update_dfobj_", &libgpu_set_update_dfobj_, "ensure that eri is updated on device for get_jk");
   m.def("get_dfobj_status", &libgpu_get_dfobj_status, "retrieve info on dfobj and cached eri blocks on device");

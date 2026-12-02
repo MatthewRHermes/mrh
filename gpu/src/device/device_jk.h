@@ -3,6 +3,8 @@
 #ifndef DEVICE_JK_H
 #define DEVICE_JK_H
 
+#include <vector>
+
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 
@@ -39,18 +41,34 @@ public:
   void pull_get_jk(py::array_t<double> _vj, py::array_t<double> _vk,
                    int nao, int nset, int with_k, int with_j);
 
+  // all DF blocks of a dfobj from the device cache in one call (init + compute per block);
+  // returns the # of blocks, or -1 (nothing launched) if the cache cannot supply all of them
+  int get_jk_cached(int blksize, int naoaux, int nao, int nset,
+                    py::array_t<double> _dmtril, py::list & _dms_list,
+                    int with_k, size_t addr_dfobj, int with_j);
+
   // kernel launchers (implemented in pm/<platform>/jk.cpp)
   void getjk_rho(double *, double *, double *, int, int, int);
   void getjk_vj(double *, double *, double *, int, int, int, int);
 
 private:
 
-  // dmtril broadcast at the start of init_get_jk(), and the multi-device vj/vk
-  // pull. Each has two implementations selected at run time by ctx.enable_p2p:
-  // *_p2p stages through peer-accessible device buffers (mgpu_bcast/mgpu_reduce),
+  // pointer-level bodies of init_get_jk()/get_jk(), shared with get_jk_cached()
+  void init_get_jk_block(int blksize, int nset, int nao, int count);
+  void get_jk_block(int naux, int nao, int nset, double * eri1,
+                    int with_k, int count, size_t addr_dfobj, int with_j);
+
+  // Input staging: on the first block (count == 0) of a get_jk, dmtril and dms are copied
+  // once into pinned host buffers, and async H->D pushes to all participating devices are
+  // issued right away (each device's in-order queue runs them before its blocks' kernels).
+  // Pushing pageable numpy memory per device and array, or the blocking mgpu_bcast, stalled
+  // the host.
+  void stage_inputs(double * dmtril, py::list & _dms_list, int nset, int nao, int with_j, int with_k);
+  void push_inputs(int ndev, int nset, int nao, int with_j, int with_k);
+
+  // multi-device vj/vk pull, selected at run time by ctx.enable_p2p:
+  // *_p2p reduces through peer-accessible device buffers (mgpu_reduce),
   // *_staged stages through the pinned host buffers buf_vj/buf_vk.
-  void push_dmtril_p2p(my_device_data *, double *, int, int, int);
-  void push_dmtril_staged(my_device_data *, double *, int, int, int);
   void pull_get_jk_p2p(py::array_t<double>, py::array_t<double>, int, int, int, int);
   void pull_get_jk_staged(py::array_t<double>, py::array_t<double>, int, int, int, int);
 
@@ -58,6 +76,10 @@ private:
 
   double * buf_vj, * buf_vk;
   int size_buf_vj, size_buf_vk;
+
+  double * h_dmtril, * h_dms; // pinned staging of the get_jk inputs
+  int size_h_dmtril, size_h_dms;
+  std::vector<int> pushed; // devices with pushes from h_dmtril/h_dms that may be in flight
 };
 
 #endif

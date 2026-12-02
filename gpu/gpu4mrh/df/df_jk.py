@@ -58,6 +58,17 @@ def _eri_blocks(gpu, dfobj, blksize, nao, log):
         for count, naux in enumerate(block_naux):
             yield count, _NO_ERI, naux
 
+def _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, with_k, with_j, log):
+    '''All DF blocks from the device cache in a single libgpu call (no per-block Python loop).
+    Returns False, having launched nothing, if the cache cannot supply every block of
+    dfobj.loop(blksize); the caller then loops over the host blocks, which fills the cache.'''
+    if not skip_cached_loop or dfobj._cderi is None: return False # loop() would build it
+    nblk = libgpu.compute_get_jk_cached(gpu, blksize, dfobj.get_naoaux(), nao, nset,
+                                        dmtril, dms, int(with_k), id(dfobj), int(with_j))
+    if nblk < 0: return False
+    log.debug('df_jk: %d DF blocks of dfobj %#x from the device cache', nblk, id(dfobj))
+    return True
+
 def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
     gpu = resolve_use_gpu(dfobj)
     
@@ -104,7 +115,8 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
         #t2 = (logger.process_clock(), logger.perf_counter())
 
 #        dms = [numpy.asarray(x, order='F') for x in dms]
-        for count, eri1, naux in _eri_blocks(gpu, dfobj, blksize, nao, log):
+        cached = gpu and _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, False, True, log)
+        for count, eri1, naux in ([] if cached else _eri_blocks(gpu, dfobj, blksize, nao, log)):
             if gpu:
                 libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, 0, count)
                 libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 0, count, id(dfobj), 1)
@@ -174,8 +186,8 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
 #        blksize = dfobj.blockdim # hard-coded to constant size for now
         if not gpu: buf = numpy.empty((2,blksize,nao,nao))
 
-
-        for count, eri1, naux in _eri_blocks(gpu, dfobj, blksize, nao, log):
+        cached = gpu and _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, True, with_j, log)
+        for count, eri1, naux in ([] if cached else _eri_blocks(gpu, dfobj, blksize, nao, log)):
 
             if gpu:
                 libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, naux, count)

@@ -41,6 +41,8 @@ public:
 
   void set_update_dfobj_(int _val);
   void get_dfobj_status(size_t addr_dfobj, py::array_t<int> _arg);
+  // every block of the given partition cached with matching shape, and no refresh pending
+  bool dfobj_cached(size_t addr_dfobj, const std::vector<int> & block_naux, int nao_pair);
   int evict_dfobj(size_t addr_dfobj);
 
   // process-wide registry of dfobjs whose lifetime Python tracks (mrh.my_pyscf.gpu.eri_cache.track);

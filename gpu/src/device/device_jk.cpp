@@ -13,61 +13,101 @@ DeviceJk::DeviceJk(DeviceContext & _ctx)
   buf_vk = nullptr;
   size_buf_vj = 0;
   size_buf_vk = 0;
+
+  h_dmtril = nullptr;
+  h_dms = nullptr;
+  size_h_dmtril = 0;
+  size_h_dms = 0;
 }
 
 DeviceJk::~DeviceJk()
 {
   if(buf_vj) ctx.pm->dev_free_host(buf_vj);
   if(buf_vk) ctx.pm->dev_free_host(buf_vk);
+  if(h_dmtril) ctx.pm->dev_free_host(h_dmtril);
+  if(h_dms) ctx.pm->dev_free_host(h_dms);
   buf_vj = nullptr;
   buf_vk = nullptr;
+  h_dmtril = nullptr;
+  h_dms = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
 
-// Distribute dmtril to all devices at the start of init_get_jk(). The dmtril
-// array is identical across devices, so this is a broadcast: *_p2p goes
-// host -> device 0 then device-device via mgpu_bcast, *_staged pushes the
-// host buffer to each device independently.
-void DeviceJk::push_dmtril_p2p(my_device_data * dd, double * dmtril, int count, int nset, int nao_pair)
+// Copy this get_jk's dmtril and dms into the pinned staging buffers (count == 0 only).
+// Pushes from the previous get_jk may still be reading them, so drain those queues first
+// (normally already drained by pull_get_jk, in which case the wait returns immediately).
+void DeviceJk::stage_inputs(double * dmtril, py::list & _dms_list, int nset, int nao, int with_j, int with_k)
 {
-  if(count != 0) return;
-
-  size_t size = nset * nao_pair * sizeof(double);
-
-  std::vector<double *> dmtril_vec(ctx.num_devices); // array of device addresses 
-
-  dmtril_vec[0] = dd->jk.d_dmtril;
+  if((int) pushed.size() != ctx.num_devices) pushed.assign(ctx.num_devices, 0);
   
-  for(int i=1; i<ctx.num_devices; ++i) {
-    my_device_data * dest = &(ctx.device_data[i]);
-
-    // ensure memory allocated ; duplicating what's in init_get_jk()
-    
-    if(size > dest->jk.size_dmtril) {
-      dest->jk.size_dmtril = size;
-
-      ctx.pm->dev_set_device(i);
-      if(dest->jk.d_dmtril) ctx.pm->dev_free(dest->jk.d_dmtril, "dmtril");
-      dest->jk.d_dmtril = (double *) ctx.pm->dev_malloc(size, "dmtril", FLERR); // why is this not async?
-    }
-    
-    dmtril_vec[i] = dest->jk.d_dmtril;
+  for(int i=0; i<ctx.num_devices; ++i) {
+    if(!pushed[i]) continue;
+    ctx.pm->dev_set_device(i);
+    ctx.pm->dev_stream_wait();
+    pushed[i] = 0;
   }
   
-  ctx.comm->mgpu_bcast(dmtril_vec, dmtril, size);  // host -> gpu 0, then Bcast to all gpu
+  if(with_j) {
+    const int nao_pair = nao * (nao+1) / 2;
+    const int n = nset * nao_pair;
+    grow_array_host(ctx.pm, h_dmtril, n, size_h_dmtril, "h:dmtril");
+#pragma omp parallel for
+    for(int j=0; j<n; ++j) h_dmtril[j] = dmtril[j];
+  }
+  
+  if(with_k) {
+    const int nao2 = nao * nao;
+    grow_array_host(ctx.pm, h_dms, nset * nao2, size_h_dms, "h:dms");
+    
+    std::vector<double *> src(nset); // element k of the (nset, nao, nao) list, Fortran order
+    for(int k=0; k<nset; ++k) {
+      py::array_t<double> _dms = static_cast<py::array_t<double>>(_dms_list[k]);
+      py::buffer_info info_dms = _dms.request();
+      src[k] = static_cast<double*>(info_dms.ptr);
+    }
+    
+    for(int k=0; k<nset; ++k) {
+      double * dst = &(h_dms[k * nao2]);
+      const double * s = src[k];
+#pragma omp parallel for
+      for(int j=0; j<nao2; ++j) dst[j] = s[j];
+    }
+  }
 }
 
 /* ---------------------------------------------------------------------- */
 
-void DeviceJk::push_dmtril_staged(my_device_data * dd, double * dmtril, int count, int nset, int nao_pair)
+// Push the staged inputs to devices 0..ndev-1, all async from pinned memory, issued together
+// at the start of the get_jk so the H->D copies of all devices overlap. Buffers are grown here
+// because a device's init_get_jk_block may not have run yet.
+void DeviceJk::push_inputs(int ndev, int nset, int nao, int with_j, int with_k)
 {
-  if(count >= ctx.num_devices) return;
-
-  int err = ctx.pm->dev_push_async(dd->jk.d_dmtril, dmtril, nset * nao_pair * sizeof(double));
-  if(err) {
-    printf("LIBGPU:: dev_push_async(d_dmtril) failed on count= %i\n",count);
-    exit(1);
+  const int nao_pair = nao * (nao+1) / 2;
+  
+  for(int i=0; i<ndev; ++i) {
+    ctx.pm->dev_set_device(i);
+    my_device_data * dd = &(ctx.device_data[i]);
+    
+    if(with_j) {
+      grow_array(ctx.pm, dd->jk.d_dmtril, nset * nao_pair, dd->jk.size_dmtril, "dmtril", FLERR);
+      int err = ctx.pm->dev_push_async(dd->jk.d_dmtril, h_dmtril, nset * nao_pair * sizeof(double));
+      if(err) {
+	printf("LIBGPU:: dev_push_async(d_dmtril) failed on device= %i\n",i);
+	exit(1);
+      }
+    }
+    
+    if(with_k) {
+      grow_array(ctx.pm, dd->jk.d_dms, nset * nao * nao, dd->jk.size_dms, "dms", FLERR);
+      int err = ctx.pm->dev_push_async(dd->jk.d_dms, h_dms, nset * nao * nao * sizeof(double));
+      if(err) {
+	printf("LIBGPU:: dev_push_async(d_dms) failed on device= %i  nset= %i  nao= %i\n",i,nset,nao);
+	exit(1);
+      }
+    }
+    
+    pushed[i] = 1;
   }
 }
 
@@ -75,8 +115,13 @@ void DeviceJk::push_dmtril_staged(my_device_data * dd, double * dmtril, int coun
 
 void DeviceJk::init_get_jk(py::array_t<double> _eri1, py::array_t<double> _dmtril, int blksize, int nset, int nao, int naux, int count)
 {
+  init_get_jk_block(blksize, nset, nao, count);
+}
+
+void DeviceJk::init_get_jk_block(int blksize, int nset, int nao, int count)
+{
 #ifdef _DEBUG_DEVICE
-  printf("LIBGPU :: Inside Device::init_get_jk() :: blksize= %i  nset= %i  nao= %i  naux= %i  count= %i\n",blksize,nset,nao,naux,count);
+  printf("LIBGPU :: Inside Device::init_get_jk() :: blksize= %i  nset= %i  nao= %i  count= %i\n",blksize,nset,nao,count);
 #endif
 
   ctx.pm->dev_profile_start("init_get_jk");
@@ -88,8 +133,6 @@ void DeviceJk::init_get_jk(py::array_t<double> _eri1, py::array_t<double> _dmtri
   ctx.pm->dev_set_device(device_id);
 
   my_device_data * dd = &(ctx.device_data[device_id]);
-  
-  //  if(dd->stream == nullptr) dd->stream = pm->dev_get_queue();
   
   int nao_pair = nao * (nao+1) / 2;
   
@@ -125,13 +168,6 @@ void DeviceJk::init_get_jk(py::array_t<double> _eri1, py::array_t<double> _dmtri
   
   ctx.cache->dd_fetch_pumap(dd, nao, _PUMAP_2D_UNPACK);
   
-  // Create blas handle
-
-  // if(dd->handle == nullptr) {
-  //   ml->create_handle();
-  //   //    dd->handle = ml->get_handle();
-  // }
- 
   // do all devices participate in calculation?
   
   if(count == 0) 
@@ -157,6 +193,61 @@ void DeviceJk::get_jk(int naux, int nao, int nset,
 		    py::array_t<double> _vj, py::array_t<double> _vk,
 		    int with_k, int count, size_t addr_dfobj, int with_j)
 {
+  py::buffer_info info_eri1 = _eri1.request(); // 2D array (naux, nao_pair)
+  py::buffer_info info_dmtril = _dmtril.request(); // 2D array (nset, nao_pair)
+
+  // an empty host block means "use the cached device block" (no host data; a cache miss is an error)
+  double * eri1 = (info_eri1.size > 0) ? static_cast<double*>(info_eri1.ptr) : nullptr;
+  double * dmtril = static_cast<double*>(info_dmtril.ptr);
+
+  // per-block API: the # of blocks is not known here, so push to every device
+  if(count == 0) {
+    ctx.pm->dev_profile_start("get_jk :: stage");
+    stage_inputs(dmtril, _dms_list, nset, nao, with_j, with_k);
+    push_inputs(ctx.num_devices, nset, nao, with_j, with_k);
+    ctx.pm->dev_profile_stop();
+  }
+  
+  get_jk_block(naux, nao, nset, eri1, with_k, count, addr_dfobj, with_j);
+}
+
+/* ---------------------------------------------------------------------- */
+
+int DeviceJk::get_jk_cached(int blksize, int naoaux, int nao, int nset,
+			    py::array_t<double> _dmtril, py::list & _dms_list,
+			    int with_k, size_t addr_dfobj, int with_j)
+{
+  // same partition as dfobj.loop(blksize)
+  std::vector<int> block_naux;
+  for(int b0=0; b0<naoaux; b0+=blksize) block_naux.push_back(MIN(blksize, naoaux-b0));
+  
+  const int nao_pair = nao * (nao+1) / 2;
+  
+  if(block_naux.empty() || !ctx.cache->dfobj_cached(addr_dfobj, block_naux, nao_pair)) return -1;
+  
+  py::buffer_info info_dmtril = _dmtril.request(); // 2D array (nset, nao_pair)
+  double * dmtril = static_cast<double*>(info_dmtril.ptr);
+
+  const int nblk = block_naux.size();
+  
+  ctx.pm->dev_profile_start("get_jk :: stage");
+  stage_inputs(dmtril, _dms_list, nset, nao, with_j, with_k);
+  push_inputs(MIN(nblk, ctx.num_devices), nset, nao, with_j, with_k);
+  ctx.pm->dev_profile_stop();
+  
+  for(int count=0; count<nblk; ++count) {
+    init_get_jk_block(blksize, nset, nao, count);
+    get_jk_block(block_naux[count], nao, nset, nullptr, with_k, count, addr_dfobj, with_j);
+  }
+  
+  return nblk;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
+			    int with_k, int count, size_t addr_dfobj, int with_j)
+{
 #ifdef _DEBUG_DEVICE
   printf("LIBGPU :: Inside Device::get_jk() w/ with_j= %i  with_k= %i\n",with_j,with_k);
 #endif
@@ -173,47 +264,16 @@ void DeviceJk::get_jk(int naux, int nao, int nset,
 
   dd->active = 1;
 
-  py::buffer_info info_eri1 = _eri1.request(); // 2D array (naux, nao_pair)
-  py::buffer_info info_dmtril = _dmtril.request(); // 2D array (nset, nao_pair)
-
-  // an empty host block means "use the cached device block" (no host data; a cache miss is an error)
-  double * eri1 = (info_eri1.size > 0) ? static_cast<double*>(info_eri1.ptr) : nullptr;
-  double * dmtril = static_cast<double*>(info_dmtril.ptr);
-
   int nao_pair = nao * (nao+1) / 2;
 
-  // Bcast() from master device ; make sure devices arrays allocated
+  // dmtril (J) and dms (K) were pushed to this device at count == 0 (push_inputs)
   
   // dmtril, rho and vj are only needed for J (K uses dms)
   
   if(with_j) {
-    if (ctx.enable_p2p) push_dmtril_p2p(dd, dmtril, count, nset, nao_pair);
-    else                push_dmtril_staged(dd, dmtril, count, nset, nao_pair);
-    
     int _size_rho = nset * naux;
     grow_array(ctx.pm, dd->jk.d_rho, _size_rho, dd->jk.size_rho, "rho", FLERR);
   }
-    
-#if 0
-  py::buffer_info info_vj = _vj.request(); // 2D array (nset, nao_pair)
-  py::buffer_info info_vk = _vk.request(); // 3D array (nset, nao, nao)
-  
-  printf("LIBGPU:: device= %i  naux= %i  nao= %i  nset= %i  nao_pair= %i  count= %i\n",device_id,naux,nao,nset,nao_pair,count);
-  printf("LIBGPU::shape: dmtril= (%i,%i)  eri1= (%i,%i)  rho= (%i, %i)   vj= (%i,%i)  vk= (%i,%i,%i)\n",
-  	 info_dmtril.shape[0], info_dmtril.shape[1],
-  	 info_eri1.shape[0], info_eri1.shape[1],
-  	 info_dmtril.shape[0], info_eri1.shape[0],
-  	 info_vj.shape[0], info_vj.shape[1],
-  	 info_vk.shape[0],info_vk.shape[1],info_vk.shape[2]);
-  
-  DevArray2D da_eri1 = DevArray2D(eri1, naux, nao_pair, ctx.pm, DA_HOST);
-  //  printf("LIBGPU:: eri1= %p  dfobj= %lu  count= %i  combined= %lu\n",eri1,addr_dfobj,count,addr_dfobj+count);
-  printf("LIBGPU:: dfobj= %#012x  count= %i  combined= %#012x  update_dfobj= %i\n",addr_dfobj,count,addr_dfobj+count, ctx.cache->update_dfobj);
-  printf("LIBGPU::     0:      %f %f %f %f\n",da_eri1(0,0), da_eri1(0,1), da_eri1(0,nao_pair-2), da_eri1(0,nao_pair-1));
-  printf("LIBGPU::     1:      %f %f %f %f\n",da_eri1(1,0), da_eri1(1,1), da_eri1(1,nao_pair-2), da_eri1(1,nao_pair-1));
-  printf("LIBGPU::     naux-2: %f %f %f %f\n",da_eri1(naux-2,0), da_eri1(naux-2,1), da_eri1(naux-2,nao_pair-2), da_eri1(naux-2,nao_pair-1));
-  printf("LIBGPU::     naux-1: %f %f %f %f\n",da_eri1(naux-1,0), da_eri1(naux-1,1), da_eri1(naux-1,nao_pair-2), da_eri1(naux-1,nao_pair-1));
-#endif
   
   double * d_eri = ctx.cache->dd_fetch_eri(dd, eri1, naux, nao_pair, addr_dfobj, count);
 
@@ -266,27 +326,7 @@ void DeviceJk::get_jk(int naux, int nao, int nset,
     
   for(int indxK=0; indxK<nset; ++indxK) {
 
-    double t4 = omp_get_wtime();
-    
-    py::array_t<double> _dms = static_cast<py::array_t<double>>(_dms_list[indxK]); // element of 3D array (nset, nao, nao)
-    py::buffer_info info_dms = _dms.request(); // 2D
-
-    double * dms = static_cast<double*>(info_dms.ptr);
-
     double * d_dms = &(dd->jk.d_dms[indxK*nao*nao]);
-
-    if(count < ctx.num_devices) {
-#ifdef _DEBUG_DEVICE
-      printf("LIBGPU ::  -- calling dev_push_async(dms) for indxK= %i  nset= %i\n",indxK,nset);
-#endif
-    
-      int err = ctx.pm->dev_push_async(d_dms, dms, nao*nao*sizeof(double));
-      if(err) {
-	printf("LIBGPU:: dev_push_async(d_dms) on indxK= %i\n",indxK);
-	printf("LIBGPU:: d_dms= %p  dms= %p  nao= %i  device= %i\n",(void*) d_dms, (void*) dms,nao,device_id);
-	exit(1);
-      }
-    }
 
     {
       const double alpha = 1.0;
@@ -519,3 +559,8 @@ void Device::get_jk(int naux, int nao, int nset,
 
 void Device::pull_get_jk(py::array_t<double> _vj, py::array_t<double> _vk, int nao, int nset, int with_k, int with_j)
 { _jk->pull_get_jk(_vj, _vk, nao, nset, with_k, with_j); }
+
+int Device::get_jk_cached(int blksize, int naoaux, int nao, int nset,
+			  py::array_t<double> _dmtril, py::list & _dms_list,
+			  int with_k, size_t addr_dfobj, int with_j)
+{ return _jk->get_jk_cached(blksize, naoaux, nao, nset, _dmtril, _dms_list, with_k, addr_dfobj, with_j); }

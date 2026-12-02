@@ -92,6 +92,7 @@ public :
 	      py::array_t<double>, py::array_t<double>,
 	      int, int, size_t, int);
   void pull_get_jk(py::array_t<double>, py::array_t<double>, int, int, int, int);
+  int get_jk_cached(int, int, int, int, py::array_t<double>, py::list &, int, size_t, int);
 
   void set_update_dfobj_(int); // forwarder -> DeviceCache
   void get_dfobj_status(size_t, py::array_t<int>); // forwarder -> DeviceCache

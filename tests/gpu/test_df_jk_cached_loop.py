@@ -23,6 +23,12 @@ def _make (use_gpu=None):
     mf.conv_tol = 1e-11
     return mf
 
+def _cpu_get_jk (dfobj, dm, **kw):
+    '''Reference vj, vk from PySCF's CPU df_jk.get_jk on the same DF object (patch_cpu_kernel
+    keeps the CPU kernel as __wrapped__ of the GPU-dispatching one).'''
+    from pyscf.df import df_jk as pyscf_df_jk
+    return pyscf_df_jk.get_jk.__wrapped__(dfobj, dm, **kw)
+
 def setUpModule():
     global e_ref, dm_ref, vj_ref, vk_ref, vklr_ref
     assert getattr(lib.param, 'use_gpu', None) is None
@@ -91,6 +97,42 @@ class KnownValues (unittest.TestCase):
                 self.assertIs(vjlr, 0)
                 self.assertAlmostEqual(abs(vk - vk_ref).max(), 0, 9)
                 self.assertAlmostEqual(abs(vklr - vklr_ref).max(), 0, 9)
+
+    def test_single_call_from_cache (self):
+        # once every block is cached, get_jk is one compute_get_jk_cached call (no per-block
+        # compute_get_jk); inputs are staged per call, so changing dms between calls must be seen
+        mf = _make(self.gpu)
+        mf.kernel()
+        dfobj = mf.with_df
+        numpy.random.seed(7)
+        nao = mf.mol.nao
+        a = numpy.random.rand(2, nao, nao) * .1
+        dm2 = a + a.transpose(0,2,1) # two symmetric dms (nset = 2)
+        dm2[0] += dm_ref
+        calls = Counter()
+        wrapped = {}
+        for name in ('compute_get_jk', 'compute_get_jk_cached'):
+            fn = getattr(libgpu, name)
+            def counted (*args, _fn=fn, _name=name):
+                ret = _fn(*args)
+                calls[_name] += 1
+                if _name == 'compute_get_jk_cached': calls['nblk', ret] += 1
+                return ret
+            wrapped[name] = counted
+        with mock.patch.multiple(libgpu, **wrapped):
+            for dm in (dm_ref, dm2, dm_ref):
+                for kw in ({}, {'with_k': False}, {'with_j': False}):
+                    vj, vk = dfobj.get_jk(dm, **kw)
+                    vj_cpu, vk_cpu = _cpu_get_jk(dfobj, dm, **kw)
+                    with self.subTest(nset=numpy.ndim(dm)-1, **kw):
+                        if kw.get('with_j', True):
+                            self.assertAlmostEqual(abs(vj - vj_cpu).max(), 0, 9)
+                        if kw.get('with_k', True):
+                            self.assertAlmostEqual(abs(vk - vk_cpu).max(), 0, 9)
+        self.assertEqual(calls['compute_get_jk'], 0, calls)
+        self.assertEqual(calls['compute_get_jk_cached'], 9, calls)
+        nblk = -(-dfobj.get_naoaux() // BLOCKDIM)
+        self.assertEqual(calls['nblk', nblk], 9, calls)
 
     def test_other_partition_not_trusted (self):
         mf = _make(self.gpu)
