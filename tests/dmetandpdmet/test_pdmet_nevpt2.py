@@ -3,7 +3,7 @@ import numpy as np
 from pyscf import mcscf, mrpt
 from pyscf.pbc import gto, scf
 from pyscf.csf_fci import csf_solver
-from mrh.my_pyscf.pdmet import runpDMET, addons
+from mrh.my_pyscf.pdmet import runpDMET
 
 '''
 ***** PDMET-NEVPT2 Embedding *****
@@ -26,11 +26,12 @@ class KnownValues(unittest.TestCase):
         mf = scf.RHF(cell, exxdiv=None).density_fit()
         mf.kernel()
 
-        orblst = addons.mo_comps(['F 2s', 'F 2p'], cell, 
-                                 mf.mo_coeff, orth_method='meta-lowdin').argsort()
+        # Active orbital: the singly occupied F 2p orbital. (Selecting it by F 2s/2p
+        # character is ambiguous: in gth-SZV several MOs are pure F to ~1e-10.)
+        somo = np.where(mf.mo_occ == 1)[0]
         # Generating the reference values
         mc = mcscf.CASSCF(mf, 1, 1)
-        mo = mc.sort_mo(orblst[-mc.ncas:], base=0)
+        mo = mc.sort_mo(somo, base=0)
         mc.fcisolver  = csf_solver(cell, smult=2)
         mc.kernel(mo)
 
@@ -47,12 +48,9 @@ class KnownValues(unittest.TestCase):
                             density_fit=True)
         
         # Active space orbitals
-        mo_coeff = mypdmet.ao2eo @ dmet_mf.mo_coeff
-        orblst = addons.mo_comps(['F 2s', 'F 2p'], cell, mo_coeff, 
-                                 orth_method='meta-lowdin').argsort()
-        
+        somo = np.where(dmet_mf.mo_occ == 1)[0]
         mc = mcscf.CASSCF(dmet_mf, 1, 1)
-        mo = mc.sort_mo(orblst[-mc.ncas:], base=0)
+        mo = mc.sort_mo(somo, base=0)
         mc.fcisolver  = csf_solver(cell, smult=2)
         mc.kernel(mo)
 
