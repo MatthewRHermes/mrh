@@ -22,6 +22,8 @@ DeviceJk::DeviceJk(DeviceContext & _ctx)
 
 DeviceJk::~DeviceJk()
 {
+  print_block_summary();
+  
   if(buf_vj) ctx.pm->dev_free_host(buf_vj);
   if(buf_vk) ctx.pm->dev_free_host(buf_vk);
   if(h_dmtril) ctx.pm->dev_free_host(h_dmtril);
@@ -30,6 +32,46 @@ DeviceJk::~DeviceJk()
   buf_vk = nullptr;
   h_dmtril = nullptr;
   h_dms = nullptr;
+}
+
+/* ---------------------------------------------------------------------- */
+
+// One line at teardown: the DF block partition used by get_jk (most frequent one), how it spread
+// over the devices, and the blockdim that gives one block per device with its work-buffer cost.
+// Always printed (if get_jk ran) so the choice of blockdim can be checked for any workload.
+void DeviceJk::print_block_summary()
+{
+  if(partitions.empty()) return;
+  
+  long calls = 0;
+  auto best = partitions.begin();
+  for(auto it = partitions.begin(); it != partitions.end(); ++it) {
+    calls += it->second.calls;
+    if(it->second.calls > best->second.calls) best = it;
+  }
+  
+  const int naux = best->first.first;
+  const int blksize = best->first.second;
+  const int nblk = best->second.nblk;
+  const int nao = best->second.nao_max;
+  const int ndev = ctx.num_devices;
+  const int per_lo = nblk / ndev;
+  const int per_hi = (nblk + ndev - 1) / ndev;
+  
+  const int blk1 = (naux + ndev - 1) / ndev; // one block per device
+  const double gb1 = 3.0 * blk1 * (double) nao * nao * sizeof(double) / 1e9; // buf1..3 in init_get_jk_block
+  
+  char other[64] = "";
+  if(partitions.size() > 1) snprintf(other, sizeof(other), " (+%zu other partitions)", partitions.size() - 1);
+  
+  if(per_lo == per_hi)
+    printf("LIBGPU :: get_jk :: %ld calls, naux= %i blockdim= %i -> %i blocks on %i devices (%i per device): balanced%s\n",
+	   calls, naux, blksize, nblk, ndev, per_hi, other);
+  else
+    printf("LIBGPU :: get_jk :: %ld calls, naux= %i blockdim= %i -> %i blocks on %i devices (%i-%i per device): "
+	   "blockdim= %i gives 1 per device (3 x %.2f GB buffers per device at nao= %i)%s\n",
+	   calls, naux, blksize, nblk, ndev, per_lo, per_hi, blk1, gb1 / 3.0, nao, other);
+  fflush(stdout);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -129,6 +171,8 @@ void DeviceJk::init_get_jk_block(int blksize, int nset, int nao, int count)
   double t0 = omp_get_wtime();
 
   const int device_id = count % ctx.num_devices;
+  
+  if(count == 0) { cur_nblk = 0; cur_naux = 0; cur_blksize = blksize; cur_nao = nao; }
   
   ctx.pm->dev_set_device(device_id);
 
@@ -264,6 +308,9 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
 
   dd->active = 1;
 
+  cur_naux += naux;
+  cur_nblk = count + 1;
+  
   int nao_pair = nao * (nao+1) / 2;
 
   // dmtril (J) and dms (K) were pushed to this device at count == 0 (push_inputs)
@@ -400,6 +447,14 @@ void DeviceJk::pull_get_jk(py::array_t<double> _vj, py::array_t<double> _vk, int
 
   if (ctx.enable_p2p) pull_get_jk_p2p(_vj, _vk, nao, nset, with_k, with_j);
   else                pull_get_jk_staged(_vj, _vk, nao, nset, with_k, with_j);
+  
+  if(cur_nblk > 0) {
+    JkPartition & jp = partitions[std::make_pair(cur_naux, cur_blksize)];
+    jp.calls++;
+    jp.nblk = cur_nblk;
+    if(cur_nao > jp.nao_max) jp.nao_max = cur_nao;
+    cur_nblk = 0;
+  }
   
   ctx.pm->dev_profile_stop();
   

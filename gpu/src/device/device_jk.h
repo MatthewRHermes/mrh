@@ -4,6 +4,8 @@
 #define DEVICE_JK_H
 
 #include <vector>
+#include <map>
+#include <utility>
 
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
@@ -80,6 +82,13 @@ private:
   double * h_dmtril, * h_dms; // pinned staging of the get_jk inputs
   int size_h_dmtril, size_h_dms;
   std::vector<int> pushed; // devices with pushes from h_dmtril/h_dms that may be in flight
+
+  // block-partition summary printed once at teardown (~DeviceJk): per get_jk call the
+  // (naux, blksize) partition, accumulated as # calls and the largest nao seen
+  void print_block_summary();
+  int cur_nblk = 0, cur_naux = 0, cur_blksize = 0, cur_nao = 0;
+  struct JkPartition { long calls = 0; int nblk = 0; int nao_max = 0; };
+  std::map<std::pair<int,int>, JkPartition> partitions; // key: (naux, blksize)
 };
 
 #endif
