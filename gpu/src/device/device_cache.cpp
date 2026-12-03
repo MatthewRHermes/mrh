@@ -1,6 +1,8 @@
 /* -*- c++ -*- */
 
 #include <stdio.h>
+#include <math.h>
+#include <stdlib.h>
 
 #include "device.h"
 
@@ -27,6 +29,12 @@ DeviceCache::DeviceCache(DeviceContext & _ctx)
 {
   update_dfobj = 0;
   full_dfobj = 0;
+  
+  const char * env = getenv("LIBGPU_JK_UNPACKED_CACHE");
+  if(env && atoi(env) == 0) {
+    unpacked_enabled = false;
+    printf("LIBGPU :: LIBGPU_JK_UNPACKED_CACHE=0: get_jk unpacks the DF blocks on every call\n");
+  }
 }
 
 DeviceCache::~DeviceCache()
@@ -38,6 +46,25 @@ DeviceCache::~DeviceCache()
 	     eri_size[i]*sizeof(double)/1024./1024., eri_count[i], eri_update[i], eri_device[i]);
   }
 
+  {
+    // one line, always: what the ERI cache holds at the end of the run
+    double gb_packed = 0.0, gb_unpacked = 0.0;
+    int n_unpacked = 0;
+    for(int i=0; i<eri_addr.size(); ++i) {
+      gb_packed += eri_size[i] * sizeof(double) / 1e9;
+      if(d_eri_unpacked[i]) {
+	const int naux = eri_extra[i*_ERI_CACHE_EXTRA];
+	const int nao_pair = eri_extra[i*_ERI_CACHE_EXTRA+1];
+	const int nao = (int) ((sqrt(8.0 * nao_pair + 1.0) - 1.0) / 2.0 + 0.5);
+	gb_unpacked += (double) naux * nao * nao * sizeof(double) / 1e9;
+	n_unpacked++;
+      }
+    }
+    if(!eri_addr.empty())
+      printf("LIBGPU :: eri cache :: %zu blocks %.2f GB packed; %i unpacked %.2f GB (%i unpacks)%s\n",
+	     eri_addr.size(), gb_packed, n_unpacked, gb_unpacked, num_unpack, unpacked_enabled ? "" : " [disabled]");
+  }
+  
 #ifdef _DEBUG_ERI_CACHE
   for(int i=0; i<d_eri_host.size(); ++i) ctx.pm->dev_free_host( d_eri_host[i] );
 #endif
@@ -45,6 +72,7 @@ DeviceCache::~DeviceCache()
     int id = eri_device[i];
     ctx.pm->dev_set_device(id);
     ctx.pm->dev_free(d_eri_cache[i], "eri_cache");
+    if(d_eri_unpacked[i]) ctx.pm->dev_free(d_eri_unpacked[i], "eri_cache_unpacked");
   }
   eri_addr.clear();
 }
@@ -84,6 +112,7 @@ int DeviceCache::evict_dfobj(size_t addr_dfobj)
 
     ctx.pm->dev_set_device(eri_device[i]);
     ctx.pm->dev_free(d_eri_cache[i], "eri_cache");
+    drop_unpacked(i);
 #ifdef _DEBUG_ERI_CACHE
     ctx.pm->dev_free_host(d_eri_host[i]);
     d_eri_host.erase(d_eri_host.begin() + i);
@@ -97,6 +126,8 @@ int DeviceCache::evict_dfobj(size_t addr_dfobj)
     eri_device.erase(eri_device.begin() + i);
     eri_extra.erase(eri_extra.begin() + i*_ERI_CACHE_EXTRA, eri_extra.begin() + (i+1)*_ERI_CACHE_EXTRA);
     d_eri_cache.erase(d_eri_cache.begin() + i);
+    d_eri_unpacked.erase(d_eri_unpacked.begin() + i);
+    eri_unpacked_valid.erase(eri_unpacked_valid.begin() + i);
 
     nevict++;
   }
@@ -329,6 +360,8 @@ double * DeviceCache::insert_eri(my_device_data * dd, double * eri1, int naux, i
 
   double * d_eri = (double *) ctx.pm->dev_malloc_async(naux * nao_pair * sizeof(double), "eri_cache", FLERR);
   d_eri_cache.push_back(d_eri);
+  d_eri_unpacked.push_back(nullptr);
+  eri_unpacked_valid.push_back(0);
 
   int err = ctx.pm->dev_push_async(d_eri, eri1, naux * nao_pair * sizeof(double));
   if(err) {
@@ -351,8 +384,14 @@ double * DeviceCache::insert_eri(my_device_data * dd, double * eri1, int naux, i
 
 /* ---------------------------------------------------------------------- */
 
-double * DeviceCache::dd_fetch_eri(my_device_data * dd, double * eri1, int naux, int nao_pair, size_t addr_dfobj, int count)
+double * DeviceCache::dd_fetch_eri(my_device_data * dd, double * eri1, int naux, int nao_pair, size_t addr_dfobj, int count,
+				   bool will_write)
 {
+  if(will_write) {
+    const int id = find_eri(addr_dfobj, count);
+    if(id >= 0) eri_unpacked_valid[id] = 0;
+  }
+  
 #if defined(_DEBUG_DEVICE) || defined(_DEBUG_ERI_CACHE)
   if(eri1 != nullptr) return dd_fetch_eri_debug(dd, eri1, naux, nao_pair, addr_dfobj, count);
 #endif
@@ -378,6 +417,7 @@ double * DeviceCache::dd_fetch_eri(my_device_data * dd, double * eri1, int naux,
     }
 
     // refreshed block changed shape: reallocate
+    drop_unpacked(id);
     ctx.pm->dev_free(d_eri, "eri_cache");
     d_eri = (double *) ctx.pm->dev_malloc_async(naux * nao_pair * sizeof(double), "eri_cache", FLERR);
     d_eri_cache[id] = d_eri;
@@ -388,6 +428,7 @@ double * DeviceCache::dd_fetch_eri(my_device_data * dd, double * eri1, int naux,
 
   if(refresh) {
     eri_update[id]++;
+    eri_unpacked_valid[id] = 0;
     int err = ctx.pm->dev_push_async(d_eri, eri1, naux * nao_pair * sizeof(double));
     if(err) {
       printf("LIBGPU:: dev_push_async(d_eri) updating eri block\n");
@@ -396,6 +437,40 @@ double * DeviceCache::dd_fetch_eri(my_device_data * dd, double * eri1, int naux,
   }
 
   return d_eri;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void DeviceCache::drop_unpacked(int id)
+{
+  // caller has set the device holding block id
+  if(d_eri_unpacked[id]) ctx.pm->dev_free(d_eri_unpacked[id], "eri_cache_unpacked");
+  d_eri_unpacked[id] = nullptr;
+  eri_unpacked_valid[id] = 0;
+}
+
+/* ---------------------------------------------------------------------- */
+
+double * DeviceCache::dd_fetch_eri_unpacked(my_device_data * dd, int naux, int nao, size_t addr_dfobj, int count)
+{
+  if(!unpacked_enabled) return nullptr;
+  
+  const int id = find_eri(addr_dfobj, count);
+  if(id < 0 || eri_device[id] != dd->device_id) return nullptr;
+  
+  const int nao_pair = nao * (nao+1) / 2;
+  if(eri_extra[id*_ERI_CACHE_EXTRA] != naux || eri_extra[id*_ERI_CACHE_EXTRA+1] != nao_pair) return nullptr;
+  
+  if(!d_eri_unpacked[id])
+    d_eri_unpacked[id] = (double *) ctx.pm->dev_malloc_async((size_t) naux * nao * nao * sizeof(double), "eri_cache_unpacked", FLERR);
+  
+  if(!eri_unpacked_valid[id]) {
+    ctx.utils->getjk_unpack_buf2(d_eri_unpacked[id], d_eri_cache[id], dd->fci.d_pumap_ptr, naux, nao, nao_pair);
+    eri_unpacked_valid[id] = 1;
+    num_unpack++;
+  }
+  
+  return d_eri_unpacked[id];
 }
 
 /* ---------------------------------------------------------------------- */
@@ -432,6 +507,7 @@ double * DeviceCache::dd_fetch_eri_debug(my_device_data * dd, double * eri1, int
     for(int i=0; i<naux*nao_pair; ++i) eri_host[i] = eri1[i];
     ctx.pm->dev_push_async(d_eri, eri1, naux * nao_pair * sizeof(double));
     eri_update[id]++;
+    eri_unpacked_valid[id] = 0;
 
     // update_dfobj fails to correctly update device ; this is an error
     if(!update_dfobj) {
@@ -451,6 +527,7 @@ double * DeviceCache::dd_fetch_eri_debug(my_device_data * dd, double * eri1, int
     printf("LIBGPU :: -- updating eri block: id= %i\n",id);
 #endif
     eri_update[id]++;
+    eri_unpacked_valid[id] = 0;
     int err = ctx.pm->dev_push_async(d_eri, eri1, naux * nao_pair * sizeof(double));
     if(err) {
       printf("LIBGPU:: dev_push_async(d_eri) updating eri block\n");

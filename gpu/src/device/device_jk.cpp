@@ -386,7 +386,12 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
     
   ctx.pm->dev_profile_start("get_jk :: with_k");
 
-  ctx.utils->getjk_unpack_buf2(dd->jk.d_buf2, d_eri, dd->fci.d_pumap_ptr, naux, nao, nao_pair);
+  // unpacked block: kept in the ERI cache (unpacked once per change of the block), else unpacked here
+  double * d_eri_unp = ctx.cache->dd_fetch_eri_unpacked(dd, naux, nao, addr_dfobj, count);
+  if(!d_eri_unp) {
+    ctx.utils->getjk_unpack_buf2(dd->jk.d_buf2, d_eri, dd->fci.d_pumap_ptr, naux, nao, nao_pair);
+    d_eri_unp = dd->jk.d_buf2;
+  }
 
 #ifdef _DEBUG_DEVICE
   printf("LIBGPU ::  -- finished\n");
@@ -416,7 +421,7 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
 	
 	ctx.ml->set_handle();
 	ctx.ml->gemm_batch((char *) "N", (char *) "N", &nao, &r, &nao,
-			   &alpha, dd->jk.d_buf2, &nao, &nao2, d_f, &nao, &zero, &beta, dd->jk.d_buf1, &nao, &stride_y, &naux);
+			   &alpha, d_eri_unp, &nao, &nao2, d_f, &nao, &zero, &beta, dd->jk.d_buf1, &nao, &stride_y, &naux);
       }
       
       {
@@ -441,7 +446,7 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
 
       ctx.ml->set_handle();
       ctx.ml->gemm_batch((char *) "T", (char *) "T", &nao, &nao, &nao,
-		     &alpha, dd->jk.d_buf2, &nao, &nao2, d_dms, &nao, &zero, &beta, dd->jk.d_buf1, &nao, &nao2, &naux);
+		     &alpha, d_eri_unp, &nao, &nao2, d_dms, &nao, &zero, &beta, dd->jk.d_buf1, &nao, &nao2, &naux);
     }
     
     // dgemm of (nao X blksize*nao) and (blksize*nao X nao) matrices - can refactor later...
@@ -471,7 +476,7 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
       const int ldc = nao;
       
       ctx.ml->set_handle();
-      ctx.ml->gemm((char *) "N", (char *) "N", &m, &n, &k, &alpha, dd->jk.d_buf2, &ldb, dd->jk.d_buf3, &lda, &beta_vk, (dd->jk.d_vkk)+vk_offset, &ldc);
+      ctx.ml->gemm((char *) "N", (char *) "N", &m, &n, &k, &alpha, d_eri_unp, &ldb, dd->jk.d_buf3, &lda, &beta_vk, (dd->jk.d_vkk)+vk_offset, &ldc);
     }
   
   } // for(nset)

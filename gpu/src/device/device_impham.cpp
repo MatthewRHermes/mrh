@@ -262,7 +262,7 @@ void DeviceImpham::compute_eri_impham_v2(int nao_s, int nao_f, int blksize, int 
   
   d_my_unpack_map_ptr = ctx.cache->dd_fetch_pumap(dd, nao_f, _PUMAP_2D_UNPACK);
   // new (transfer to exisiting smaller cholesky vector)
-  double * d_cderi_out = ctx.cache->dd_fetch_eri(dd, nullptr, naux, nao_f_pair, addr_dfobj_out, count);
+  double * d_cderi_out = ctx.cache->dd_fetch_eri(dd, nullptr, naux, nao_f_pair, addr_dfobj_out, count, true); // overwritten below
   //TODO: add growing logic 
   //ctx.ml->gemm((char *) "T", (char *) "N", &nao_f_pair, &nao_f_pair, &naux, &alpha, dd->jk.d_buf2, &ldb, dd->jk.d_buf3, &lda, &beta, (dd->jk.d_vkk)+vk_offset, &ldc);
 
