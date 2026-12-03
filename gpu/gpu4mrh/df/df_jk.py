@@ -23,6 +23,49 @@ skip_cached_loop = True
 
 _NO_ERI = numpy.empty((0, 0)) # empty host block: libgpu uses the cached device block
 
+# Factorized K: a dm tagged (pyscf convention, lib.tag_array) with mo_coeff/mo_occ is D = F.F^T,
+# F = C.sqrt(occ) over occupied columns, and K is built from F at ~nao/r fewer flops. libgpu
+# takes F (nao, r) in place of the dense dm; untagged dms use the dense K. Set False to force dense.
+factorize_k = True
+factor_max_rank = 0.5 # dense K if r > factor_max_rank * nao
+factor_check_tol = 1e-10 # stale-tag guard: |D.x - F.(F^T.x)| <= tol * max(1, |D.x|)
+_probe_vec = {}
+
+def _dm_factors(dm, dms, nao, log):
+    '''K inputs for libgpu: a list of F (nao, r) Fortran-order factors with D_k = F_k.F_k^T, from
+    the mo_coeff/mo_occ tags of dm, or None (dense K) if dm is untagged or the factors do not
+    apply (complex, negative occupations, rank > factor_max_rank * nao, or tags that do not
+    reproduce dms: tags survive in-place updates of a tagged array, so they are checked).'''
+    mo_coeff = getattr(dm, 'mo_coeff', None)
+    mo_occ = getattr(dm, 'mo_occ', None)
+    if not factorize_k or mo_coeff is None or mo_occ is None: return None
+    mo_coeff = numpy.asarray(mo_coeff)
+    mo_occ = numpy.asarray(mo_occ)
+    if mo_coeff.dtype != numpy.float64 or mo_occ.dtype.kind not in 'fiu': return None
+    nset = len(dms)
+    nmo = mo_occ.shape[-1]
+    if mo_coeff.size != nset * nao * nmo or mo_occ.size != nset * nmo: return None # e.g. ROHF tags
+    mo_coeff = mo_coeff.reshape(nset, nao, nmo)
+    mo_occ = mo_occ.reshape(nset, nmo)
+    if numpy.any(mo_occ < -1e-12): return None # indefinite: not F.F^T
+    factors = []
+    for c, occ in zip(mo_coeff, mo_occ):
+        idx = occ > 0
+        if numpy.count_nonzero(idx) > factor_max_rank * nao: return None
+        f = c[:,idx] * numpy.sqrt(occ[idx])
+        if f.shape[1] == 0: f = numpy.zeros((nao, 1)) # D = 0
+        factors.append(numpy.asarray(f, order='F'))
+    x = _probe_vec.get(nao)
+    if x is None:
+        x = _probe_vec[nao] = numpy.random.default_rng(nao).standard_normal(nao)
+    for k, (d, f) in enumerate(zip(dms, factors)):
+        dx = d @ x
+        err = numpy.linalg.norm(dx - f @ (f.T @ x))
+        if err > factor_check_tol * max(1.0, numpy.linalg.norm(dx)):
+            log.warn('df_jk: mo_coeff/mo_occ tags do not reproduce dm %d (|err| = %.2e); dense K', k, err)
+            return None
+    return factors
+
 def _cached_block_naux(gpu, dfobj, blksize, nao):
     '''Per-block naux of dfobj.loop(blksize) if every block is cached on the device and no
     refresh is pending, else None (the caller loops over the host blocks, which fills the cache).
@@ -109,7 +152,12 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
         dmtril = numpy.zeros((nset, 0))
         vj = numpy.zeros((nset, 0))
         
-    dms = [numpy.asarray(x, order='F') for x in dms]
+    factors = _dm_factors(dm, dms, nao, log) if (gpu and with_k) else None
+    if factors is not None:
+        log.debug('df_jk: factorized K, ranks %s of nao %d', [f.shape[1] for f in factors], nao)
+        dms = factors # libgpu: K input k is F (nao, r) instead of D (nao, nao)
+    else:
+        dms = [numpy.asarray(x, order='F') for x in dms]
     
     if not with_k:
         #t2 = (logger.process_clock(), logger.perf_counter())

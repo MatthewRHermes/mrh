@@ -61,8 +61,10 @@ void DeviceJk::print_block_summary()
   const int blk1 = (naux + ndev - 1) / ndev; // one block per device
   const double gb1 = 3.0 * blk1 * (double) nao * nao * sizeof(double) / 1e9; // buf1..3 in init_get_jk_block
   
-  char other[64] = "";
-  if(partitions.size() > 1) snprintf(other, sizeof(other), " (+%zu other partitions)", partitions.size() - 1);
+  char other[128] = "";
+  int len = 0;
+  if(partitions.size() > 1) len = snprintf(other, sizeof(other), " (+%zu other partitions)", partitions.size() - 1);
+  if(n_kfact + n_kdense > 0) snprintf(other + len, sizeof(other) - len, "; K: %ld factorized, %ld dense", n_kfact, n_kdense);
   
   if(per_lo == per_hi)
     printf("LIBGPU :: get_jk :: %ld calls, naux= %i blockdim= %i -> %i blocks on %i devices (%i per device): balanced%s\n",
@@ -98,22 +100,41 @@ void DeviceJk::stage_inputs(double * dmtril, py::list & _dms_list, int nset, int
     for(int j=0; j<n; ++j) h_dmtril[j] = dmtril[j];
   }
   
+  k_rank.clear();
+  k_off.clear();
+  k_size = 0;
+  
   if(with_k) {
-    const int nao2 = nao * nao;
-    grow_array_host(ctx.pm, h_dms, nset * nao2, size_h_dms, "h:dms");
-    
-    std::vector<double *> src(nset); // element k of the (nset, nao, nao) list, Fortran order
+    // each element of the (nset) list is a dense dm (nao, nao) or a factor F (nao, r), r < nao
+    std::vector<double *> src(nset);
+    k_rank.resize(nset);
+    k_off.resize(nset);
+    bool fact = false;
     for(int k=0; k<nset; ++k) {
       py::array_t<double> _dms = static_cast<py::array_t<double>>(_dms_list[k]);
       py::buffer_info info_dms = _dms.request();
+      const int r = (info_dms.ndim == 2) ? (int) info_dms.shape[1] : -1;
+      if(info_dms.ndim != 2 || info_dms.shape[0] != nao || r < 1 || r > nao) {
+	printf("LIBGPU :: get_jk :: K input %i must be (nao, nao) or (nao, r) with 0 < r < nao; nao= %i\n",k,nao);
+	exit(1);
+      }
       src[k] = static_cast<double*>(info_dms.ptr);
+      k_rank[k] = r;
+      k_off[k] = k_size;
+      k_size += nao * r;
+      if(r < nao) fact = true;
     }
+    if(fact) n_kfact++;
+    else n_kdense++;
+    
+    grow_array_host(ctx.pm, h_dms, k_size, size_h_dms, "h:dms");
     
     for(int k=0; k<nset; ++k) {
-      double * dst = &(h_dms[k * nao2]);
+      double * dst = &(h_dms[k_off[k]]);
       const double * s = src[k];
+      const int n = nao * k_rank[k];
 #pragma omp parallel for
-      for(int j=0; j<nao2; ++j) dst[j] = s[j];
+      for(int j=0; j<n; ++j) dst[j] = s[j];
     }
   }
 }
@@ -141,8 +162,9 @@ void DeviceJk::push_inputs(int ndev, int nset, int nao, int with_j, int with_k)
     }
     
     if(with_k) {
+      // sized for dense dms (>= k_size) as in init_get_jk_block, so it is not reallocated after the push
       grow_array(ctx.pm, dd->jk.d_dms, nset * nao * nao, dd->jk.size_dms, "dms", FLERR);
-      int err = ctx.pm->dev_push_async(dd->jk.d_dms, h_dms, nset * nao * nao * sizeof(double));
+      int err = ctx.pm->dev_push_async(dd->jk.d_dms, h_dms, k_size * sizeof(double));
       if(err) {
 	printf("LIBGPU:: dev_push_async(d_dms) failed on device= %i  nset= %i  nao= %i\n",i,nset,nao);
 	exit(1);
@@ -373,7 +395,43 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
     
   for(int indxK=0; indxK<nset; ++indxK) {
 
-    double * d_dms = &(dd->jk.d_dms[indxK*nao*nao]);
+    const int vk_offset = indxK * nao*nao;
+    const double beta_vk = (count < ctx.num_devices) ? 0.0 : 1.0; // first pass by each device initializes array, otherwise accumulate
+    
+    if(k_rank[indxK] < nao) {
+      
+      // factorized K: D = F.F^T, F (nao, r) column-major
+      //   Y[:, P*r:(P+1)*r] = buf2[P] . F   (nao x r per aux function P; buf2[P] symmetric)
+      //   vk += Y . Y^T                      (k = naux*r; no transpose of the block needed)
+      
+      const int r = k_rank[indxK];
+      double * d_f = &(dd->jk.d_dms[k_off[indxK]]);
+      
+      {
+	const double alpha = 1.0;
+	const double beta = 0.0;
+	const int nao2 = nao * nao;
+	const int stride_y = nao * r;
+	const int zero = 0;
+	
+	ctx.ml->set_handle();
+	ctx.ml->gemm_batch((char *) "N", (char *) "N", &nao, &r, &nao,
+			   &alpha, dd->jk.d_buf2, &nao, &nao2, d_f, &nao, &zero, &beta, dd->jk.d_buf1, &nao, &stride_y, &naux);
+      }
+      
+      {
+	const double alpha = 1.0;
+	const int k = naux * r;
+	
+	ctx.ml->set_handle();
+	ctx.ml->gemm((char *) "N", (char *) "T", &nao, &nao, &k, &alpha, dd->jk.d_buf1, &nao, dd->jk.d_buf1, &nao,
+		     &beta_vk, (dd->jk.d_vkk)+vk_offset, &nao);
+      }
+      
+      continue;
+    }
+
+    double * d_dms = &(dd->jk.d_dms[k_off[indxK]]);
 
     {
       const double alpha = 1.0;
@@ -403,7 +461,6 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
 
     {
       const double alpha = 1.0;
-      const double beta = (count < ctx.num_devices) ? 0.0 : 1.0; // first pass by each device initializes array, otherwise accumulate
       
       const int m = nao; // # of rows of first matrix buf4^T
       const int n = nao; // # of cols of second matrix buf3^T
@@ -413,10 +470,8 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
       const int ldb = nao;
       const int ldc = nao;
       
-      const int vk_offset = indxK * nao*nao;
-      
       ctx.ml->set_handle();
-      ctx.ml->gemm((char *) "N", (char *) "N", &m, &n, &k, &alpha, dd->jk.d_buf2, &ldb, dd->jk.d_buf3, &lda, &beta, (dd->jk.d_vkk)+vk_offset, &ldc);
+      ctx.ml->gemm((char *) "N", (char *) "N", &m, &n, &k, &alpha, dd->jk.d_buf2, &ldb, dd->jk.d_buf3, &lda, &beta_vk, (dd->jk.d_vkk)+vk_offset, &ldc);
     }
   
   } // for(nset)

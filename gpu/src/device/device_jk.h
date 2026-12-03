@@ -83,6 +83,13 @@ private:
   int size_h_dmtril, size_h_dms;
   std::vector<int> pushed; // devices with pushes from h_dmtril/h_dms that may be in flight
 
+  // K input per dm k, set by stage_inputs: dms[k] is either the dense dm (nao, nao) or a factor
+  // F (nao, r) with r < nao and D = F.F^T (factorized K); both Fortran order. k_rank[k] = nao
+  // means dense. k_off[k] is the offset of input k in h_dms/d_dms, k_size the total.
+  std::vector<int> k_rank, k_off;
+  int k_size = 0;
+  long n_kfact = 0, n_kdense = 0; // # get_jk calls with K, by mode (teardown summary)
+
   // block-partition summary printed once at teardown (~DeviceJk): per get_jk call the
   // (naux, blksize) partition, accumulated as # calls and the largest nao seen
   void print_block_summary();
