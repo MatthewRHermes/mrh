@@ -208,7 +208,7 @@ Device::Device()
 
 Device::~Device()
 {
-  if(verbose_level) printf("LIBGPU: destroying device\n");
+  if(verbose_level) printf("LIBGPU :: destroying device\n");
 
   delete _impham;
   _impham = nullptr;
