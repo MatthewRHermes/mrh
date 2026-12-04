@@ -20,7 +20,7 @@ DeviceJk::DeviceJk(DeviceContext & _ctx)
   size_h_dmtril = 0;
   size_h_dms = 0;
 
-  // LIBGPU_JK_THREADS=1: get_jk_cached launches each device's blocks from its own host thread
+  // threaded dispatch is the default; LIBGPU_JK_THREADS=0 selects the serial dispatch/reduction
   const char * env = getenv("LIBGPU_JK_THREADS");
   if(env) set_jk_threads(atoi(env));
 }

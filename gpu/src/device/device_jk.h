@@ -50,7 +50,8 @@ public:
                     int with_k, size_t addr_dfobj, int with_j);
 
   // get_jk_cached device dispatch: false = one host thread launches all devices' blocks in turn;
-  // true = one OpenMP thread per device launches that device's blocks (LIBGPU_JK_THREADS=1)
+  // true (default) = one OpenMP thread per device launches that device's blocks and the
+  // mgpu_reduce tree pairs run concurrently; false = serial (LIBGPU_JK_THREADS=0)
   void set_jk_threads(int val);
 
   // kernel launchers (implemented in pm/<platform>/jk.cpp)
@@ -73,7 +74,7 @@ private:
   void compute_block(int naux, int nao, int nset, double * d_eri, double * d_eri_unp,
                      int with_k, int count, int with_j);
 
-  bool jk_threads = false;
+  bool jk_threads = true;
 
   // Input staging: on the first block (count == 0) of a get_jk, dmtril and dms are copied
   // once into pinned host buffers, and async H->D pushes to all participating devices are

@@ -251,7 +251,7 @@ PYBIND11_MODULE(libgpu, m) {
   m.def("compute_get_jk_cached", &libgpu_compute_get_jk_cached, "pyscf/df/df_jk.py::get_jk(): all DF blocks from the device cache in one call; returns # blocks or -1 (not all cached, nothing launched)");
   
   m.def("set_update_dfobj_", &libgpu_set_update_dfobj_, "ensure that eri is updated on device for get_jk");
-  m.def("set_jk_threads", &libgpu_set_jk_threads, "get_jk_cached: 1 = one host thread per device launches its blocks, 0 = serial (default; env LIBGPU_JK_THREADS)");
+  m.def("set_jk_threads", &libgpu_set_jk_threads, "get_jk_cached: 1 = one host thread per device launches its blocks and reduces (default), 0 = serial (env LIBGPU_JK_THREADS)");
   m.def("get_dfobj_status", &libgpu_get_dfobj_status, "retrieve info on dfobj and cached eri blocks on device");
   m.def("register_dfobj", &libgpu_register_dfobj, "allow eri blocks of dfobj to be cached (see mrh.my_pyscf.gpu.eri_cache.track)");
   m.def("evict_dfobj", &libgpu_evict_dfobj, "drop cached eri blocks of dfobj on all live devices; returns # of blocks dropped");
