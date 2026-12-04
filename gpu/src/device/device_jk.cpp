@@ -48,10 +48,10 @@ DeviceJk::~DeviceJk()
 
 // One line at teardown: the DF block partition used by get_jk (most frequent one), how it spread
 // over the devices, and the blockdim that gives one block per device with its work-buffer cost.
-// Always printed (if get_jk ran) so the choice of blockdim can be checked for any workload.
+// Printed when verbose (and get_jk ran), so the choice of blockdim can be checked for any workload.
 void DeviceJk::print_block_summary()
 {
-  if(partitions.empty()) return;
+  if(!ctx.verbose_level || partitions.empty()) return;
   
   long calls = 0;
   auto best = partitions.begin();
@@ -272,8 +272,7 @@ void DeviceJk::get_jk(int naux, int nao, int nset,
   py::buffer_info info_eri1 = _eri1.request(); // 2D array (naux, nao_pair)
   py::buffer_info info_dmtril = _dmtril.request(); // 2D array (nset, nao_pair)
 
-  // an empty host block means "use the cached device block" (no host data; a cache miss is an error)
-  double * eri1 = (info_eri1.size > 0) ? static_cast<double*>(info_eri1.ptr) : nullptr;
+  double * eri1 = static_cast<double*>(info_eri1.ptr);
   double * dmtril = static_cast<double*>(info_dmtril.ptr);
 
   // per-block API: the # of blocks is not known here, so push to every device

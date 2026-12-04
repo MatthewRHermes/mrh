@@ -21,7 +21,6 @@ import math
 # Set False to always stream the host blocks (e.g. for timing comparisons).
 skip_cached_loop = True
 
-_NO_ERI = numpy.empty((0, 0)) # empty host block: libgpu uses the cached device block
 
 # Factorized K: a dm tagged (pyscf convention, lib.tag_array) with mo_coeff/mo_occ is D = F.F^T,
 # F = C.sqrt(occ) over occupied columns, and K is built from F at ~nao/r fewer flops. libgpu
@@ -66,45 +65,14 @@ def _dm_factors(dm, dms, nao, log):
             return None
     return factors
 
-def _cached_block_naux(gpu, dfobj, blksize, nao):
-    '''Per-block naux of dfobj.loop(blksize) if every block is cached on the device and no
-    refresh is pending, else None (the caller loops over the host blocks, which fills the cache).
-
-    Stale blocks are not possible here: DF.reset and garbage collection evict a dfobj's blocks
-    (mrh.my_pyscf.gpu.eri_cache), and LAS in-place rebuilds set update_dfobj, which makes
-    get_dfobj_status report a pending refresh.'''
-    if dfobj._cderi is None: return None # loop() would build it
-    arg = numpy.array([-1, -1, -1, -1], dtype=numpy.int32)
-    libgpu.get_dfobj_status(gpu, id(dfobj), arg)
-    if arg[3] or arg[2] < 0: return None
-    naoaux = dfobj.get_naoaux()
-    block_naux = [min(blksize, naoaux-b0) for b0 in range(0, naoaux, blksize)]
-    if arg[2] != len(block_naux): return None
-    nao_pair = nao * (nao+1) // 2
-    for count, naux in enumerate(block_naux):
-        arg[:] = (-1, -1, count, -1)
-        libgpu.get_dfobj_status(gpu, id(dfobj), arg)
-        if arg[0] != naux or arg[1] != nao_pair: return None # partial fill or other partition
-    return block_naux
-
-def _eri_blocks(gpu, dfobj, blksize, nao, log):
-    '''Yield (count, eri1, naux) over the DF blocks of dfobj. On the GPU path the host blocks
-    are only read when the device cache cannot supply all of them; otherwise eri1 is empty.'''
-    block_naux = None
-    if gpu and skip_cached_loop:
-        block_naux = _cached_block_naux(gpu, dfobj, blksize, nao)
-    if block_naux is None:
-        for count, eri1 in enumerate(dfobj.loop(blksize)):
-            yield count, eri1, eri1.shape[0]
-    else:
-        log.debug('df_jk: %d DF blocks of dfobj %#x from the device cache', len(block_naux), id(dfobj))
-        for count, naux in enumerate(block_naux):
-            yield count, _NO_ERI, naux
-
 def _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, with_k, with_j, log):
     '''All DF blocks from the device cache in a single libgpu call (no per-block Python loop).
     Returns False, having launched nothing, if the cache cannot supply every block of
-    dfobj.loop(blksize); the caller then loops over the host blocks, which fills the cache.'''
+    dfobj.loop(blksize); the caller then loops over the host blocks, which fills the cache.
+
+    Stale blocks are not possible here: DF.reset and garbage collection evict a dfobj's blocks
+    (mrh.my_pyscf.gpu.eri_cache), and LAS in-place rebuilds set update_dfobj, which libgpu
+    treats as a pending refresh (not cached).'''
     if not skip_cached_loop or dfobj._cderi is None: return False # loop() would build it
     nblk = libgpu.compute_get_jk_cached(gpu, blksize, dfobj.get_naoaux(), nao, nset,
                                         dmtril, dms, int(with_k), id(dfobj), int(with_j))
@@ -164,7 +132,8 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
 
 #        dms = [numpy.asarray(x, order='F') for x in dms]
         cached = gpu and _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, False, True, log)
-        for count, eri1, naux in ([] if cached else _eri_blocks(gpu, dfobj, blksize, nao, log)):
+        for count, eri1 in ([] if cached else enumerate(dfobj.loop(blksize))):
+            naux = eri1.shape[0]
             if gpu:
                 libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, 0, count)
                 libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 0, count, id(dfobj), 1)
@@ -235,7 +204,8 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
         if not gpu: buf = numpy.empty((2,blksize,nao,nao))
 
         cached = gpu and _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, True, with_j, log)
-        for count, eri1, naux in ([] if cached else _eri_blocks(gpu, dfobj, blksize, nao, log)):
+        for count, eri1 in ([] if cached else enumerate(dfobj.loop(blksize))):
+            naux = eri1.shape[0]
 
             if gpu:
                 libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, naux, count)

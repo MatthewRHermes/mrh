@@ -138,10 +138,23 @@ class KnownValues (unittest.TestCase):
         mf = _make(self.gpu)
         mf.kernel()
         dfobj, nao = mf.with_df, mf.mol.nao
-        naux = df_jk._cached_block_naux(self.gpu, dfobj, BLOCKDIM, nao)
-        self.assertIsNotNone(naux)
-        self.assertEqual(sum(naux), dfobj.get_naoaux())
-        self.assertIsNone(df_jk._cached_block_naux(self.gpu, dfobj, BLOCKDIM+1, nao))
+        dm = mf.make_rdm1()
+        dms = [numpy.asarray(dm, order='F')]
+        dmtril = lib.pack_tril(dm + dm.T)[None,:]
+        idx = numpy.arange(nao)
+        dmtril[:,idx*(idx+1)//2+idx] *= .5
+        log = lib.logger.new_logger(mf, 0)
+        # cached under the BLOCKDIM partition only: another partition is declined, nothing launched
+        self.assertFalse(df_jk._compute_cached(self.gpu, dfobj, BLOCKDIM+1, nao, 1, dmtril, dms,
+                                               True, True, log))
+        self.assertTrue(df_jk._compute_cached(self.gpu, dfobj, BLOCKDIM, nao, 1, dmtril, dms,
+                                              True, True, log))
+        vj = numpy.zeros_like(dmtril)
+        vk = numpy.zeros((1, nao, nao))
+        libgpu.pull_get_jk(self.gpu, vj, vk, nao, 1, 1, 1)
+        vj_cpu, vk_cpu = _cpu_get_jk(dfobj, dm)
+        self.assertAlmostEqual(abs(lib.unpack_tril(vj[0]) - vj_cpu).max(), 0, 9)
+        self.assertAlmostEqual(abs(vk[0] - vk_cpu).max(), 0, 9)
 
 if __name__ == "__main__":
     print("Full Tests for gpu4mrh DF get_jk skipping the host DF loop on device-cache hits")

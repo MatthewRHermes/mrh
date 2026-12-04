@@ -47,7 +47,7 @@ DeviceCache::~DeviceCache()
   }
 
   {
-    // one line, always: what the ERI cache holds at the end of the run
+    // one line (verbose): what the ERI cache holds at the end of the run
     double gb_packed = 0.0, gb_unpacked = 0.0;
     int n_unpacked = 0;
     for(int i=0; i<eri_addr.size(); ++i) {
@@ -60,7 +60,7 @@ DeviceCache::~DeviceCache()
 	n_unpacked++;
       }
     }
-    if(!eri_addr.empty())
+    if(ctx.verbose_level && !eri_addr.empty())
       printf("LIBGPU :: eri cache :: %zu blocks %.2f GB packed; %i unpacked %.2f GB (%i unpacks)%s\n",
 	     eri_addr.size(), gb_packed, n_unpacked, gb_unpacked, num_unpack, unpacked_enabled ? "" : " [disabled]");
   }

@@ -49,9 +49,9 @@ public:
                     py::array_t<double> _dmtril, py::list & _dms_list,
                     int with_k, size_t addr_dfobj, int with_j);
 
-  // get_jk_cached device dispatch: false = one host thread launches all devices' blocks in turn;
-  // true (default) = one OpenMP thread per device launches that device's blocks in
-  // get_jk_cached; false = serial (LIBGPU_JK_THREADS=0, or master LIBGPU_THREADS=0)
+  // get_jk_cached device dispatch: true (default) = one OpenMP thread per device launches that
+  // device's blocks; false = one host thread launches all devices' blocks in turn (env
+  // LIBGPU_JK_THREADS=0, or master LIBGPU_THREADS=0). Results are bitwise identical.
   void set_jk_threads(int val);
 
   // kernel launchers (implemented in pm/<platform>/jk.cpp)
