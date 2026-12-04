@@ -172,6 +172,14 @@ void libgpu_set_update_dfobj_(void * ptr, int update_dfobj)
 
 /* ---------------------------------------------------------------------- */
 
+void libgpu_set_jk_threads(void * ptr, int val)
+{ 
+  LIBGPU_DEVICE(ptr)
+  dev->set_jk_threads(val);
+}
+
+/* ---------------------------------------------------------------------- */
+
 void libgpu_get_dfobj_status(void * ptr, size_t addr_dfobj, py::array_t<int> arg)
 { 
   LIBGPU_DEVICE(ptr)

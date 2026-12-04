@@ -49,6 +49,10 @@ public:
                     py::array_t<double> _dmtril, py::list & _dms_list,
                     int with_k, size_t addr_dfobj, int with_j);
 
+  // get_jk_cached device dispatch: false = one host thread launches all devices' blocks in turn;
+  // true = one OpenMP thread per device launches that device's blocks (LIBGPU_JK_THREADS=1)
+  void set_jk_threads(int val);
+
   // kernel launchers (implemented in pm/<platform>/jk.cpp)
   void getjk_rho(double *, double *, double *, int, int, int);
   void getjk_vj(double *, double *, double *, int, int, int, int);
@@ -59,6 +63,17 @@ private:
   void init_get_jk_block(int blksize, int nset, int nao, int count);
   void get_jk_block(int naux, int nao, int nset, double * eri1,
                     int with_k, int count, size_t addr_dfobj, int with_j);
+
+  // get_jk_block = prepare_block (host thread only: shared bookkeeping, buffers, ERI cache)
+  // + compute_block (kernel launches on the block's device; safe to run concurrently for
+  // different devices from different host threads)
+  void prepare_block(int naux, int nao, int nset, double * eri1,
+                     int with_k, int count, size_t addr_dfobj, int with_j,
+                     double * & d_eri, double * & d_eri_unp);
+  void compute_block(int naux, int nao, int nset, double * d_eri, double * d_eri_unp,
+                     int with_k, int count, int with_j);
+
+  bool jk_threads = false;
 
   // Input staging: on the first block (count == 0) of a get_jk, dmtril and dms are copied
   // once into pinned host buffers, and async H->D pushes to all participating devices are

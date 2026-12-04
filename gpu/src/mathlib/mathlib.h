@@ -15,6 +15,7 @@
 #if defined(_PROFILE_ML)
 #include <algorithm>
 #include <cstdio>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,6 +32,7 @@ namespace MATHLIB_NS {
 
     void record(const std::string & name)
     {
+      std::lock_guard<std::mutex> lock(mutex_); // BLAS calls may come from several host threads
       auto it = std::find(name_.begin(), name_.end(), name);
       size_t indx = it - name_.begin();
       if(indx < name_.size()) count_[indx]++;
@@ -95,6 +97,7 @@ namespace MATHLIB_NS {
 
     std::vector<std::string> name_;
     std::vector<int> count_;
+    std::mutex mutex_;
   };
 
 }

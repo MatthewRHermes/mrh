@@ -95,6 +95,7 @@ public :
   int get_jk_cached(int, int, int, int, py::array_t<double>, py::list &, int, size_t, int);
 
   void set_update_dfobj_(int); // forwarder -> DeviceCache
+  void set_jk_threads(int); // forwarder -> DeviceJk
   void get_dfobj_status(size_t, py::array_t<int>); // forwarder -> DeviceCache
   int evict_dfobj(size_t); // forwarder -> DeviceCache
  

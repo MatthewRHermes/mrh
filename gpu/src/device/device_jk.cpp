@@ -1,6 +1,7 @@
 /* -*- c++ -*- */
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "device.h"
 
@@ -18,6 +19,16 @@ DeviceJk::DeviceJk(DeviceContext & _ctx)
   h_dms = nullptr;
   size_h_dmtril = 0;
   size_h_dms = 0;
+
+  // LIBGPU_JK_THREADS=1: get_jk_cached launches each device's blocks from its own host thread
+  const char * env = getenv("LIBGPU_JK_THREADS");
+  if(env) set_jk_threads(atoi(env));
+}
+
+void DeviceJk::set_jk_threads(int val)
+{
+  jk_threads = (val != 0);
+  if(ctx.verbose_level) printf("LIBGPU :: get_jk_cached :: %s device dispatch\n", jk_threads ? "per-thread" : "serial");
 }
 
 DeviceJk::~DeviceJk()
@@ -301,10 +312,39 @@ int DeviceJk::get_jk_cached(int blksize, int naoaux, int nao, int nset,
   push_inputs(MIN(nblk, ctx.num_devices), nset, nao, with_j, with_k);
   ctx.pm->dev_profile_stop();
   
+  double t0 = omp_get_wtime();
+  
+  // serial: buffers, cache lookups (shared bookkeeping) and any cache-side unpack
+  
+  std::vector<double *> d_eri(nblk), d_eri_unp(nblk);
   for(int count=0; count<nblk; ++count) {
     init_get_jk_block(blksize, nset, nao, count);
-    get_jk_block(block_naux[count], nao, nset, nullptr, with_k, count, addr_dfobj, with_j);
+    prepare_block(block_naux[count], nao, nset, nullptr, with_k, count, addr_dfobj, with_j,
+		  d_eri[count], d_eri_unp[count]);
   }
+  
+  // launches: device d runs blocks d, d+ndev, ... in order (same per-device sequence and
+  // accumulation order either way, so results do not depend on the mode)
+  
+  const int ndev = MIN(nblk, ctx.num_devices);
+  
+  auto launch_device = [&](int d) {
+    for(int count=d; count<nblk; count+=ndev)
+      compute_block(block_naux[count], nao, nset, d_eri[count], d_eri_unp[count], with_k, count, with_j);
+  };
+  
+  if(jk_threads && ndev > 1) {
+#pragma omp parallel num_threads(ndev)
+    {
+      const int nthr = omp_get_num_threads();
+      for(int d=omp_get_thread_num(); d<ndev; d+=nthr) launch_device(d);
+    }
+  } else {
+    for(int d=0; d<ndev; ++d) launch_device(d);
+  }
+  
+  double t1 = omp_get_wtime();
+  LIBGPU_PROFILE(ctx, t1 - t0);
   
   return nblk;
 }
@@ -320,6 +360,27 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
   
   double t0 = omp_get_wtime();
 
+  double * d_eri = nullptr, * d_eri_unp = nullptr;
+  prepare_block(naux, nao, nset, eri1, with_k, count, addr_dfobj, with_j, d_eri, d_eri_unp);
+  compute_block(naux, nao, nset, d_eri, d_eri_unp, with_k, count, with_j);
+  
+  double t1 = omp_get_wtime();
+  LIBGPU_PROFILE(ctx, t1 - t0);
+  // counts in pull jk
+  
+#ifdef _DEBUG_DEVICE
+  printf("LIBGPU :: -- Leaving Device::get_jk()\n");
+#endif
+}
+
+/* ---------------------------------------------------------------------- */
+
+// Everything for one block that touches shared host state: device bookkeeping, buffer growth
+// and the ERI cache (lookup, refresh from host, cached unpacked copy). Host thread only.
+void DeviceJk::prepare_block(int naux, int nao, int nset, double * eri1,
+			     int with_k, int count, size_t addr_dfobj, int with_j,
+			     double * & d_eri, double * & d_eri_unp)
+{
   ctx.pm->dev_profile_start("get_jk :: init");
 
   const int device_id = count % ctx.num_devices;
@@ -344,9 +405,30 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
     grow_array(ctx.pm, dd->jk.d_rho, _size_rho, dd->jk.size_rho, "rho", FLERR);
   }
   
-  double * d_eri = ctx.cache->dd_fetch_eri(dd, eri1, naux, nao_pair, addr_dfobj, count);
+  d_eri = ctx.cache->dd_fetch_eri(dd, eri1, naux, nao_pair, addr_dfobj, count);
+
+  // unpacked block for K: kept in the ERI cache (unpacked once per change of the block); nullptr
+  // means compute_block unpacks into buf2
+  d_eri_unp = with_k ? ctx.cache->dd_fetch_eri_unpacked(dd, naux, nao, addr_dfobj, count) : nullptr;
 
   ctx.pm->dev_profile_stop();
+}
+
+/* ---------------------------------------------------------------------- */
+
+// Kernel launches for one block on its device: J (rho, vj) and K. Touches only this device's
+// buffers and read-only inputs (k_rank/k_off), so different devices may run it concurrently
+// from different host threads (get_jk_cached with jk_threads).
+void DeviceJk::compute_block(int naux, int nao, int nset, double * d_eri, double * d_eri_unp,
+			     int with_k, int count, int with_j)
+{
+  const int device_id = count % ctx.num_devices;
+  
+  ctx.pm->dev_set_device(device_id);
+
+  my_device_data * dd = &(ctx.device_data[device_id]);
+  
+  int nao_pair = nao * (nao+1) / 2;
   
 #ifdef _DEBUG_DEVICE
   printf("LIBGPU :: Starting with_j calculation\n");
@@ -369,25 +451,13 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
     ctx.pm->dev_profile_stop();
   }
     
-  if(!with_k) {
-    
-    double t1 = omp_get_wtime();
-    LIBGPU_PROFILE(ctx, t1 - t0);
-// counts in pull_jk
-    
-#ifdef _DEBUG_DEVICE
-    printf("LIBGPU ::  -- Leaving Device::get_jk()\n");
-#endif
-    
-    return;
-  }
+  if(!with_k) return;
   
   // buf2 = lib.unpack_tril(eri1, out=buf[1])
     
   ctx.pm->dev_profile_start("get_jk :: with_k");
 
-  // unpacked block: kept in the ERI cache (unpacked once per change of the block), else unpacked here
-  double * d_eri_unp = ctx.cache->dd_fetch_eri_unpacked(dd, naux, nao, addr_dfobj, count);
+  // unpacked block from the ERI cache (prepare_block), else unpack into this device's buf2
   if(!d_eri_unp) {
     ctx.utils->getjk_unpack_buf2(dd->jk.d_buf2, d_eri, dd->fci.d_pumap_ptr, naux, nao, nao_pair);
     d_eri_unp = dd->jk.d_buf2;
@@ -482,15 +552,6 @@ void DeviceJk::get_jk_block(int naux, int nao, int nset, double * eri1,
   } // for(nset)
     
   ctx.pm->dev_profile_stop();
-    
-  double t1 = omp_get_wtime();
-  LIBGPU_PROFILE(ctx, t1 - t0);
-  // counts in pull jk
-    
-#ifdef _DEBUG_DEVICE
-  printf("LIBGPU ::  -- finished\n");
-  printf("LIBGPU :: -- Leaving Device::get_jk()\n");
-#endif
 }
   
 /* ---------------------------------------------------------------------- */
@@ -674,6 +735,9 @@ void Device::get_jk(int naux, int nao, int nset,
 
 void Device::pull_get_jk(py::array_t<double> _vj, py::array_t<double> _vk, int nao, int nset, int with_k, int with_j)
 { _jk->pull_get_jk(_vj, _vk, nao, nset, with_k, with_j); }
+
+void Device::set_jk_threads(int val)
+{ _jk->set_jk_threads(val); }
 
 int Device::get_jk_cached(int blksize, int naoaux, int nao, int nset,
 			  py::array_t<double> _dmtril, py::list & _dms_list,
