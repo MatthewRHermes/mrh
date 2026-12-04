@@ -611,7 +611,7 @@ void DeviceJk::pull_get_jk_p2p(py::array_t<double> _vj, py::array_t<double> _vk,
   }
   
   if(with_j && v_vec[0]) {
-    ctx.comm->mgpu_reduce(v_vec, buf_vj, N, true, buf_vec, active);
+    ctx.comm->mgpu_reduce(v_vec, buf_vj, N, true, buf_vec, active, jk_threads);
     
 #pragma omp parallel for
     for(int j=0; j<N; ++j) vj[j] += buf_vj[j];
@@ -633,7 +633,7 @@ void DeviceJk::pull_get_jk_p2p(py::array_t<double> _vj, py::array_t<double> _vk,
   }
   
   if(v_vec[0]) {
-    ctx.comm->mgpu_reduce(v_vec, buf_vk, N, true, buf_vec, active);
+    ctx.comm->mgpu_reduce(v_vec, buf_vk, N, true, buf_vec, active, jk_threads);
     
 #pragma omp parallel for
     for(int j=0; j<N; ++j) vk[j] += buf_vk[j];

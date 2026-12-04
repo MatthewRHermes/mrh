@@ -27,10 +27,15 @@ public:
   ~DeviceComm();
 
   void mgpu_bcast(std::vector<double *> d_ptr, double * h_ptr, size_t size);
+  // binary-tree reduce to device 0, then pull to h_ptr. threaded: the disjoint pairs at each
+  // tree level run on separate host threads (bitwise identical to serial)
   void mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N, bool blocking,
-                   std::vector<double *> buf_ptr, std::vector<int> active);
+                   std::vector<double *> buf_ptr, std::vector<int> active, bool threaded = false);
 
 private:
+
+  void reduce_pair(std::vector<double *> & d_ptr, std::vector<double *> & buf_ptr,
+                   int dest, int src, int N, bool blocking);
 
   DeviceContext & ctx;
 };
