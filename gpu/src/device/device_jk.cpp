@@ -20,9 +20,8 @@ DeviceJk::DeviceJk(DeviceContext & _ctx)
   size_h_dmtril = 0;
   size_h_dms = 0;
 
-  // threaded dispatch is the default; LIBGPU_JK_THREADS=0 selects the serial dispatch/reduction
-  const char * env = getenv("LIBGPU_JK_THREADS");
-  if(env) set_jk_threads(atoi(env));
+  // threaded dispatch is the default; LIBGPU_JK_THREADS=0 (or LIBGPU_THREADS=0) selects serial
+  jk_threads = libgpu_env_threads("LIBGPU_JK_THREADS");
 }
 
 void DeviceJk::set_jk_threads(int val)
@@ -611,7 +610,7 @@ void DeviceJk::pull_get_jk_p2p(py::array_t<double> _vj, py::array_t<double> _vk,
   }
   
   if(with_j && v_vec[0]) {
-    ctx.comm->mgpu_reduce(v_vec, buf_vj, N, true, buf_vec, active, jk_threads);
+    ctx.comm->mgpu_reduce(v_vec, buf_vj, N, true, buf_vec, active);
     
 #pragma omp parallel for
     for(int j=0; j<N; ++j) vj[j] += buf_vj[j];
@@ -633,7 +632,7 @@ void DeviceJk::pull_get_jk_p2p(py::array_t<double> _vj, py::array_t<double> _vk,
   }
   
   if(v_vec[0]) {
-    ctx.comm->mgpu_reduce(v_vec, buf_vk, N, true, buf_vec, active, jk_threads);
+    ctx.comm->mgpu_reduce(v_vec, buf_vk, N, true, buf_vec, active);
     
 #pragma omp parallel for
     for(int j=0; j<N; ++j) vk[j] += buf_vk[j];
@@ -738,6 +737,9 @@ void Device::pull_get_jk(py::array_t<double> _vj, py::array_t<double> _vk, int n
 
 void Device::set_jk_threads(int val)
 { _jk->set_jk_threads(val); }
+
+void Device::set_reduce_threads(int val)
+{ _comm->set_reduce_threads(val); }
 
 int Device::get_jk_cached(int blksize, int naoaux, int nao, int nset,
 			  py::array_t<double> _dmtril, py::list & _dms_list,

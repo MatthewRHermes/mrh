@@ -96,6 +96,7 @@ public :
 
   void set_update_dfobj_(int); // forwarder -> DeviceCache
   void set_jk_threads(int); // forwarder -> DeviceJk
+  void set_reduce_threads(int); // forwarder -> DeviceComm
   void get_dfobj_status(size_t, py::array_t<int>); // forwarder -> DeviceCache
   int evict_dfobj(size_t); // forwarder -> DeviceCache
  

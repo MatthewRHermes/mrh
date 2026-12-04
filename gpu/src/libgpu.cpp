@@ -180,6 +180,14 @@ void libgpu_set_jk_threads(void * ptr, int val)
 
 /* ---------------------------------------------------------------------- */
 
+void libgpu_set_reduce_threads(void * ptr, int val)
+{ 
+  LIBGPU_DEVICE(ptr)
+  dev->set_reduce_threads(val);
+}
+
+/* ---------------------------------------------------------------------- */
+
 void libgpu_get_dfobj_status(void * ptr, size_t addr_dfobj, py::array_t<int> arg)
 { 
   LIBGPU_DEVICE(ptr)

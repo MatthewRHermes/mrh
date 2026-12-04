@@ -50,8 +50,8 @@ public:
                     int with_k, size_t addr_dfobj, int with_j);
 
   // get_jk_cached device dispatch: false = one host thread launches all devices' blocks in turn;
-  // true (default) = one OpenMP thread per device launches that device's blocks and the
-  // mgpu_reduce tree pairs run concurrently; false = serial (LIBGPU_JK_THREADS=0)
+  // true (default) = one OpenMP thread per device launches that device's blocks in
+  // get_jk_cached; false = serial (LIBGPU_JK_THREADS=0, or master LIBGPU_THREADS=0)
   void set_jk_threads(int val);
 
   // kernel launchers (implemented in pm/<platform>/jk.cpp)

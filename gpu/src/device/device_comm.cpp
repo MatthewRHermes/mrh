@@ -16,6 +16,13 @@
 DeviceComm::DeviceComm(DeviceContext & _ctx)
   : ctx(_ctx)
 {
+  reduce_threads = libgpu_env_threads("LIBGPU_REDUCE_THREADS");
+}
+
+void DeviceComm::set_reduce_threads(int val)
+{
+  reduce_threads = (val != 0);
+  if(ctx.verbose_level) printf("LIBGPU :: mgpu_reduce :: %s tree\n", reduce_threads ? "threaded" : "serial");
 }
 
 DeviceComm::~DeviceComm()
@@ -75,7 +82,7 @@ void DeviceComm::reduce_pair(std::vector<double *> & d_ptr, std::vector<double *
 
 /* ---------------------------------------------------------------------- */
 
-void DeviceComm::mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N, bool blocking, std::vector<double *> buf_ptr, std::vector<int> active, bool threaded)
+void DeviceComm::mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N, bool blocking, std::vector<double *> buf_ptr, std::vector<int> active)
 {
 #if defined(_DEBUG_P2P)
   printf("LIBGPU :: -- GPU-GPU Reduction  Starting!\n");
@@ -125,9 +132,9 @@ void DeviceComm::mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N,
       
       int nsend = nactive - nrecv;
 
-      // pairs at one level touch disjoint devices: with threaded, one host thread per pair
+      // pairs at one level touch disjoint devices: with reduce_threads, one host thread per pair
       // (each selects its own device); the same pairs and additions either way -> bitwise identical
-#pragma omp parallel for num_threads(nsend) schedule(static,1) if(threaded && nsend > 1)
+#pragma omp parallel for num_threads(nsend) schedule(static,1) if(reduce_threads && nsend > 1)
       for(int i=0; i<nsend; ++i) {
 
 	int dest = i;
