@@ -112,8 +112,11 @@ namespace PM_NS {
     void profile_memory(size_t, std::string, int mode);
     
     std::vector<cudaStream_t> my_queues;
-    cudaStream_t * current_queue;
-    int current_queue_id;
+    // current device/queue, per host thread: set by dev_set_device()/dev_set_queue(), so several
+    // host threads can drive different devices at once (DeviceJk::get_jk_cached)
+    static thread_local int current_id_;
+    int current_queue_id() const { return current_id_; }
+    cudaStream_t * current_queue() { return (current_id_ < 0) ? nullptr : &(my_queues[current_id_]); }
     
 #if defined (_PROFILE_PM_MEM)
     std::vector<std::string> profile_mem_name;

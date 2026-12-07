@@ -26,6 +26,8 @@ extern "C"
   void libgpu_barrier(void *);
 
   void libgpu_set_update_dfobj_(void *, int);
+  void libgpu_set_jk_threads(void *, int);
+  void libgpu_set_reduce_threads(void *, int);
   void libgpu_get_dfobj_status(void *, size_t, py::array_t<int>);
   void libgpu_register_dfobj(size_t);
   int libgpu_evict_dfobj(size_t);
@@ -38,9 +40,11 @@ extern "C"
 			     int, int, int,
 			     py::array_t<double>, py::array_t<double>, py::list &,
 			     py::array_t<double>, py::array_t<double>,
-			     int, int, size_t);
+			     int, int, size_t, int);
   
-  void libgpu_pull_get_jk(void *, py::array_t<double>, py::array_t<double>, int, int, int);
+  void libgpu_pull_get_jk(void *, py::array_t<double>, py::array_t<double>, int, int, int, int);
+  int libgpu_compute_get_jk_cached(void *, int, int, int, int,
+                                   py::array_t<double>, py::list &, int, size_t, int);
   
   //AO2MO
   void libgpu_push_mo_coeff(void *, 
@@ -245,8 +249,11 @@ PYBIND11_MODULE(libgpu, m) {
   m.def("compute_get_jk", &libgpu_compute_get_jk, "pyscf/df/df_jk.py::get_jk()");
   m.def("init_get_jk", &libgpu_init_get_jk, "alloc for get_jk()");
   m.def("pull_get_jk", &libgpu_pull_get_jk, "retrieve vj & vk from get_jk()");
+  m.def("compute_get_jk_cached", &libgpu_compute_get_jk_cached, "pyscf/df/df_jk.py::get_jk(): all DF blocks from the device cache in one call; returns # blocks or -1 (not all cached, nothing launched)");
   
   m.def("set_update_dfobj_", &libgpu_set_update_dfobj_, "ensure that eri is updated on device for get_jk");
+  m.def("set_jk_threads", &libgpu_set_jk_threads, "get_jk_cached: 1 = one host thread per device launches its blocks (default), 0 = serial (env LIBGPU_JK_THREADS, master LIBGPU_THREADS)");
+  m.def("set_reduce_threads", &libgpu_set_reduce_threads, "mgpu_reduce: 1 = tree pairs of a level on separate host threads (default), 0 = serial (env LIBGPU_REDUCE_THREADS, master LIBGPU_THREADS)");
   m.def("get_dfobj_status", &libgpu_get_dfobj_status, "retrieve info on dfobj and cached eri blocks on device");
   m.def("register_dfobj", &libgpu_register_dfobj, "allow eri blocks of dfobj to be cached (see mrh.my_pyscf.gpu.eri_cache.track)");
   m.def("evict_dfobj", &libgpu_evict_dfobj, "drop cached eri blocks of dfobj on all live devices; returns # of blocks dropped");

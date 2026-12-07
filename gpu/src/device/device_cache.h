@@ -41,6 +41,8 @@ public:
 
   void set_update_dfobj_(int _val);
   void get_dfobj_status(size_t addr_dfobj, py::array_t<int> _arg);
+  // every block of the given partition cached with matching shape, and no refresh pending
+  bool dfobj_cached(size_t addr_dfobj, const std::vector<int> & block_naux, int nao_pair);
   int evict_dfobj(size_t addr_dfobj);
 
   // process-wide registry of dfobjs whose lifetime Python tracks (mrh.my_pyscf.gpu.eri_cache.track);
@@ -49,8 +51,16 @@ public:
   static void unregister_dfobj(size_t addr_dfobj);
 
   int * dd_fetch_pumap(my_device_data *, int, int);
-  double * dd_fetch_eri(my_device_data *, double *, int, int, size_t, int);
+  // Packed (naux, nao_pair) block. will_write: the caller overwrites the block on the device
+  // (e.g. the impurity Hamiltonian), so its unpacked copy is dropped. Every writer must pass it.
+  double * dd_fetch_eri(my_device_data *, double *, int, int, size_t, int, bool will_write = false);
   double * dd_fetch_eri_debug(my_device_data *, double *, int, int, size_t, int);
+
+  // Unpacked (naux, nao, nao) copy of a cached block (get_jk K), kept on the same device and
+  // rebuilt only after the packed block changed (host push, refresh, will_write). Requires the
+  // _PUMAP_2D_UNPACK map for nao in dd->fci.d_pumap_ptr. nullptr if disabled
+  // (LIBGPU_JK_UNPACKED_CACHE=0) or the block is not cached: the caller unpacks into a buffer.
+  double * dd_fetch_eri_unpacked(my_device_data *, int naux, int nao, size_t addr_dfobj, int count);
 
   int update_dfobj; // reset to zero in DeviceJk::pull_get_jk
 
@@ -77,6 +87,11 @@ private:
   std::vector<int> eri_device; // device id holding cache
 
   std::vector<double *> d_eri_cache; // pointers for device caches
+  std::vector<double *> d_eri_unpacked; // unpacked copies (nullptr if none)
+  std::vector<int> eri_unpacked_valid; // unpacked copy matches the packed block
+  bool unpacked_enabled = true; // LIBGPU_JK_UNPACKED_CACHE (default 1)
+  int num_unpack = 0; // # times a block was unpacked into the cache (statistics)
+  void drop_unpacked(int id);
   std::vector<double *> d_eri_host; // values on host for checking if update
 };
 

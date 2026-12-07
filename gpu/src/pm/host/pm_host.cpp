@@ -11,13 +11,22 @@
 
 using namespace PM_NS;
 
+thread_local int PM::current_id_ = 0;
+
 PM::PM()
 {
+  current_id_ = 0;
+  num_devices = 1;
+  const char * env = getenv("LIBGPU_HOST_NUM_DEVICES");
+  if(env && atoi(env) > 1) {
+    num_devices = atoi(env);
+    printf("LIBGPU :: LIBGPU_HOST_NUM_DEVICES set: emulating %i devices on the host\n",num_devices);
+  }
 }
 
 int PM::dev_num_devices()
 {
-  return 1;
+  return num_devices;
 }
 
 void PM::dev_properties(int device)
@@ -35,11 +44,12 @@ void PM::dev_check_errors()
 
 void PM::dev_set_device(int device)
 {
+  current_id_ = device;
 }
 
 int PM::dev_get_device()
 {
-  return 0;
+  return current_id_;
 }
 
 void* PM::dev_malloc(size_t N, std::string name, const char *file, int line)
@@ -129,6 +139,7 @@ void PM::dev_stream_wait()
 
 void PM::dev_set_queue(int queue_id)
 {
+  current_id_ = queue_id;
 }
 
 void * PM::dev_get_queue()

@@ -13,6 +13,8 @@
 
 using namespace PM_NS;
 
+thread_local int PM::current_id_ = -1;
+
 /* ---------------------------------------------------------------------- */
 
 PM::PM()
@@ -32,6 +34,7 @@ PM::PM()
   }
 
   cudaSetDevice(0);
+  current_id_ = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -200,8 +203,7 @@ void PM::dev_set_device(int id)
   cudaSetDevice(id);
   _CUDA_CHECK_ERRORS();
 
-  current_queue = &(my_queues[id]);
-  current_queue_id = id;
+  current_id_ = id;
 
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_set_devices()\n");
@@ -220,7 +222,7 @@ int PM::dev_get_device()
   cudaGetDevice(&id);
   _CUDA_CHECK_ERRORS();
 
-  current_queue_id = id; // matches whatever cudaGetDevice() returns
+  // the current queue (current_id_) is set only by dev_set_device()/dev_set_queue()
 
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_get_device() : id= %i\n",id);
@@ -245,7 +247,7 @@ void * PM::dev_malloc(size_t N, std::string name, const char * file, int line)
   cudaError err = cudaGetLastError();
   if(err != cudaSuccess) {
     printf("LIBGPU :: Error : PM::dev_malloc() failed to allocate %lu bytes for name= %s on device %i from file= %s line= %i\n",
-	   N,name.c_str(),current_queue_id,file,line);
+	   N,name.c_str(),current_queue_id(),file,line);
     print_mem_summary();
     exit(1);
   }
@@ -271,13 +273,13 @@ void * PM::dev_malloc_async(size_t N, std::string name, const char * file, int l
 #ifdef _NO_CUDA_ASYNC
   cudaMalloc((void**) &ptr, N);
 #else
-  cudaMallocAsync((void**) &ptr, N, *current_queue);
+  cudaMallocAsync((void**) &ptr, N, *current_queue());
 #endif
 
   cudaError err = cudaGetLastError();
   if(err != cudaSuccess) {
     printf("LIBGPU :: Error : PM::dev_malloc_async() failed to allocate %lu bytes for name= %s on device %i from file= %s line= %i\n",
-	   N,name.c_str(),current_queue_id,file,line);
+	   N,name.c_str(),current_queue_id(),file,line);
     print_mem_summary();
     exit(1);
   }
@@ -309,7 +311,7 @@ void * PM::dev_malloc_async(size_t N, cudaStream_t &s, std::string name, const c
   cudaError err = cudaGetLastError();
   if(err != cudaSuccess) {
     printf("LIBGPU :: Error : PM::dev_malloc_async() failed to allocate %lu bytes for name= %s on device %i from file= %s line= %i\n",
-	   N,name.c_str(),current_queue_id,file,line);
+	   N,name.c_str(),current_queue_id(),file,line);
     print_mem_summary();
     exit(1);
   }
@@ -371,7 +373,7 @@ void PM::dev_free_async(void * ptr, std::string name)
 #ifdef _NO_CUDA_ASYNC
   if(ptr) cudaFree(ptr);
 #else 
-  if(ptr) cudaFreeAsync(ptr, *current_queue);
+  if(ptr) cudaFreeAsync(ptr, *current_queue());
 #endif
   _CUDA_CHECK_ERRORS();
   
@@ -442,7 +444,7 @@ int PM::dev_push_async(void * d_ptr, void * h_ptr, size_t N)
   printf("Inside PM::dev_push_async()\n");
 #endif
   
-  cudaMemcpyAsync(d_ptr, h_ptr, N, cudaMemcpyHostToDevice, *current_queue);
+  cudaMemcpyAsync(d_ptr, h_ptr, N, cudaMemcpyHostToDevice, *current_queue());
   _CUDA_CHECK_ERRORS2();
   
 #ifdef _DEBUG_PM
@@ -494,7 +496,7 @@ void PM::dev_pull_async(void * d_ptr, void * h_ptr, size_t N)
   printf("Inside PM::dev_pull_async()\n");
 #endif
   
-  cudaMemcpyAsync(h_ptr, d_ptr, N, cudaMemcpyDeviceToHost, *current_queue);
+  cudaMemcpyAsync(h_ptr, d_ptr, N, cudaMemcpyDeviceToHost, *current_queue());
   _CUDA_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -542,7 +544,7 @@ void PM::dev_memcpy_peer_async(void * d_ptr, int dest, void * s_ptr, int src, si
   printf("Inside PM::dev_memcpy_peer_async()\n");
 #endif
   
-  cudaMemcpyPeerAsync(d_ptr, dest, s_ptr, src, N, *current_queue);
+  cudaMemcpyPeerAsync(d_ptr, dest, s_ptr, src, N, *current_queue());
   _CUDA_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -611,7 +613,7 @@ int PM::dev_stream_create()
 #if 1
   // just return id of current main stream
 
-  int id = current_queue_id;
+  int id = current_queue_id();
 #else
   cudaStream_t s;
 
@@ -638,7 +640,7 @@ void PM::dev_stream_create(cudaStream_t & s)
 #endif
 
 #if 1
-  s = *current_queue;
+  s = *current_queue();
 #else
   cudaStreamCreate(&s);
   _CUDA_CHECK_ERRORS();
@@ -662,7 +664,7 @@ void PM::dev_stream_destroy()
 #if 1
 
 #else
-  int id = current_queue_id;
+  int id = current_queue_id();
   
   cudaStreamDestroy(my_queues[id]);
   _CUDA_CHECK_ERRORS();
@@ -703,7 +705,7 @@ void PM::dev_stream_wait()
   printf("Inside PM::dev_stream_wait()\n");
 #endif
   
-  cudaStreamSynchronize(*current_queue);
+  cudaStreamSynchronize(*current_queue());
   _CUDA_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -735,8 +737,7 @@ void PM::dev_set_queue(int id)
   printf("Inside PM::dev_set_queue()\n");
 #endif
 
-  current_queue = &(my_queues[id]);
-  current_queue_id = id;
+  current_id_ = id;
 
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_set_queue()\n");
@@ -751,7 +752,7 @@ cudaStream_t * PM::dev_get_queue()
   printf("Inside PM::dev_get_queue()\n");
 #endif
 
-  cudaStream_t * q = current_queue;
+  cudaStream_t * q = current_queue();
   
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_get_queue()\n");
@@ -793,7 +794,7 @@ void PM::dev_profile_next(const char * label)
 #if defined (_PROFILE_PM_MEM)
 void PM::profile_memory(size_t N, std::string name_, int mode)
 {
-  std::string name = name_ + "-" + std::to_string(current_queue_id);
+  std::string name = name_ + "-" + std::to_string(current_queue_id());
   //  printf("PM::dev_malloc()  name= %s\n",name.c_str());
 
   auto it_ = std::find(profile_mem_name.begin(), profile_mem_name.end(), name);

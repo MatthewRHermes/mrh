@@ -27,12 +27,22 @@ public:
   ~DeviceComm();
 
   void mgpu_bcast(std::vector<double *> d_ptr, double * h_ptr, size_t size);
+  // binary-tree reduce to device 0, then pull to h_ptr. With reduce_threads, the disjoint pairs
+  // at each tree level run on separate host threads (bitwise identical to serial)
   void mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N, bool blocking,
                    std::vector<double *> buf_ptr, std::vector<int> active);
 
+  // true (default) = threaded tree; false = serial (LIBGPU_REDUCE_THREADS=0, or LIBGPU_THREADS=0)
+  void set_reduce_threads(int val);
+
 private:
 
+  void reduce_pair(std::vector<double *> & d_ptr, std::vector<double *> & buf_ptr,
+                   int dest, int src, int N, bool blocking);
+
   DeviceContext & ctx;
+
+  bool reduce_threads = true;
 };
 
 #endif

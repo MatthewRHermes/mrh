@@ -71,8 +71,13 @@ namespace PM_NS {
     void uuid_print(size_t);
 
     std::vector<void *> my_queues;
-    void * current_queue;
-    int current_queue_id;
+
+    // emulated devices (LIBGPU_HOST_NUM_DEVICES, default 1): all share host memory, so the
+    // multi-device paths (block distribution, reductions, per-device threads) can be tested here
+    int num_devices;
+
+    // current device, per host thread (set by dev_set_device()/dev_set_queue())
+    static thread_local int current_id_;
   };
 
 }

@@ -6,9 +6,20 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <stdlib.h>
 
 #include "../pm/pm.h"
 #include "../mathlib/mathlib.h"
+
+// Host-threading switches (multi-device dispatch/reduction): the specific variable (e.g.
+// LIBGPU_JK_THREADS, LIBGPU_REDUCE_THREADS) wins when set, else the master LIBGPU_THREADS, else on.
+// 0 = serial. Threaded and serial give bitwise identical results.
+inline bool libgpu_env_threads(const char * name)
+{
+  const char * env = getenv(name);
+  if(!env) env = getenv("LIBGPU_THREADS");
+  return env ? (atoi(env) != 0) : true;
+}
 
 class DeviceComm; // forward decl for DeviceContext::comm (owned multi-GPU comm subdomain)
 class DeviceCache; // forward decl for DeviceContext::cache (owned ERI cache subdomain)

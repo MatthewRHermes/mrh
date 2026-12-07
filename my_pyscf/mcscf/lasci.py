@@ -1293,8 +1293,30 @@ class LASCINoSymm (casci.CASCI):
         mo = mo_coeff[:,:ncore]
         moH = mo.conjugate ().T
         dm_core = mo @ moH
-        dm_cas = self.make_rdm1s_sub (mo_coeff=mo_coeff, **kwargs).sum (0)
-        return dm_core[None,:,:] + dm_cas
+        casdm1s_sub = kwargs.pop ('casdm1s_sub', None)
+        if casdm1s_sub is None:
+            casdm1s_sub = self.make_casdm1s_sub (**{k: v for k, v in kwargs.items ()
+                                                    if k != 'include_core'})
+        dm_cas = self.make_rdm1s_sub (mo_coeff=mo_coeff, casdm1s_sub=casdm1s_sub, **kwargs).sum (0)
+        return self._tag_rdm1s (dm_core[None,:,:] + dm_cas, mo_coeff, ncore, casdm1s_sub)
+
+    def _tag_rdm1s (self, dm1s, mo_coeff, ncore, casdm1s_sub):
+        '''Attach mo_coeff (2,nao,nmo) and mo_occ (2,nmo) to dm1s (pyscf lib.tag_array convention,
+        dm1s[s] = (mo_coeff[s]*mo_occ[s]) @ mo_coeff[s].T): the core orbitals with occupation 1 and
+        the natural orbitals of each fragment. DF get_jk (pyscf and gpu4mrh) then builds K from
+        these factors. Real only; the tags are dropped by any numpy operation on dm1s.'''
+        if not (np.isrealobj (mo_coeff) and np.isrealobj (dm1s)): return dm1s
+        mo_core = mo_coeff[:,:ncore]
+        cs = [[mo_core], [mo_core]]
+        occs = [[np.ones (ncore)], [np.ones (ncore)]]
+        for idx, casdm1s in enumerate (casdm1s_sub):
+            mo = self.get_mo_slice (idx, mo_coeff=mo_coeff)
+            for s in range (2):
+                w, v = linalg.eigh (casdm1s[s])
+                cs[s].append (mo @ v)
+                occs[s].append (w)
+        return lib.tag_array (dm1s, mo_coeff=np.stack ([np.hstack (c) for c in cs], axis=0),
+                              mo_occ=np.stack ([np.concatenate (o) for o in occs], axis=0))
 
     def make_rdm1 (self, mo_coeff=None, ci=None, **kwargs):
         ''' Get spin-summed, rootspace- and locally state-averaged 1-RDM in the AO basis.
@@ -2008,7 +2030,7 @@ class LASCINoSymm (casci.CASCI):
         if mol is None: mol = self.mol
         nao = mol.nao_nr ()
         if dm is None: dm = self.make_rdm1 (include_core=True, **kwargs).reshape (nao, nao)
-        dm = np.asarray (dm)
+        dm = np.asanyarray (dm) # keep mo_coeff/mo_occ tags (factorized K in DF get_jk)
         if isinstance (self, _DFLASCI):
             vj, vk = self.with_df.get_jk(dm, hermi=hermi)
         else:
@@ -2041,6 +2063,8 @@ class LASCINoSymm (casci.CASCI):
         mo_core = mo_coeff[:,:ncore]
         mo_cas = mo_coeff[:,ncore:nocc]
         dm_core = 2*mo_core @ mo_core.conj ().T
+        if np.isrealobj (mo_core): # factors for DF get_jk
+            dm_core = lib.tag_array (dm_core, mo_coeff=mo_core, mo_occ=np.full (ncore, 2.0))
         if veff_core is None: veff_core = getattr (veff, 'c', None)
         if veff_core is None: veff_core = self.get_veff (dm=dm_core)
         h1eff = self.get_hcore () + veff_core
