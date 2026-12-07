@@ -1,1 +1,1 @@
-git+https://github.com/pyscf/pyscf.git@df3ecc07f1e47677a727a262bded78c18b31075d
+git+https://github.com/pyscf/pyscf.git@8de0083b3756698d0387b15a953119f4865b715e
