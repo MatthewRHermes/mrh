@@ -1,1 +1,1 @@
-git+https://github.com/MatthewRHermes/pyscf-forge.git@3444ffaead06cf7a193d05e0603bb6929136b5f9
+git+https://github.com/pyscf/pyscf-forge.git@86776f96225cca7810b38a13a166e7e3f3f6c085
