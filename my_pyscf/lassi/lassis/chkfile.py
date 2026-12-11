@@ -18,10 +18,11 @@ def load_lsis_(lsis, chkfile=None, method_key='lsi',
     data = load (chkfile, method_key)
     if data is None: raise KeyError ('{} record not in chkfile'.format (method_key.upper()))
 
-    lsis = las_chkfile._load_las_1_(lsis, data,
-                                    keys_config=keys_config,
-                                    keys_saconstr=keys_saconstr,
-                                    keys_results=keys_results)
+    with lsi_chkfile.state_average_env (lsis):
+        lsis = las_chkfile._load_las_1_(lsis, data,
+                                        keys_config=keys_config,
+                                        keys_saconstr=keys_saconstr,
+                                        keys_results=keys_results)
     lsis = _load_lsis_ci_(lsis, data)
     lsis.prepare_model_states_()
     return lsis
