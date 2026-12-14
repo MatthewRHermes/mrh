@@ -1304,7 +1304,10 @@ class LASCINoSymm (casci.CASCI):
         '''Attach mo_coeff (2,nao,nmo) and mo_occ (2,nmo) to dm1s (pyscf lib.tag_array convention,
         dm1s[s] = (mo_coeff[s]*mo_occ[s]) @ mo_coeff[s].T): the core orbitals with occupation 1 and
         the natural orbitals of each fragment. DF get_jk (pyscf and gpu4mrh) then builds K from
-        these factors. Real only; the tags are dropped by any numpy operation on dm1s.'''
+        these factors. Real only; the tags are dropped by any numpy operation on dm1s.
+        Untagged if any fragment occupation is negative (casdm1s_sub may be supplied by the
+        caller and need not be N-representable): pyscf's CPU DF get_jk silently drops
+        non-positive mo_occ, which would give a wrong K.'''
         if not (np.isrealobj (mo_coeff) and np.isrealobj (dm1s)): return dm1s
         mo_core = mo_coeff[:,:ncore]
         cs = [[mo_core], [mo_core]]
@@ -1313,6 +1316,7 @@ class LASCINoSymm (casci.CASCI):
             mo = self.get_mo_slice (idx, mo_coeff=mo_coeff)
             for s in range (2):
                 w, v = linalg.eigh (casdm1s[s])
+                if w.size and w.min () < -1e-12: return dm1s
                 cs[s].append (mo @ v)
                 occs[s].append (w)
         return lib.tag_array (dm1s, mo_coeff=np.stack ([np.hstack (c) for c in cs], axis=0),
@@ -2063,7 +2067,7 @@ class LASCINoSymm (casci.CASCI):
         mo_core = mo_coeff[:,:ncore]
         mo_cas = mo_coeff[:,ncore:nocc]
         dm_core = 2*mo_core @ mo_core.conj ().T
-        if np.isrealobj (mo_core): # factors for DF get_jk
+        if ncore and np.isrealobj (mo_core): # factors for DF get_jk (pyscf's crash on 0 columns)
             dm_core = lib.tag_array (dm_core, mo_coeff=mo_core, mo_occ=np.full (ncore, 2.0))
         if veff_core is None: veff_core = getattr (veff, 'c', None)
         if veff_core is None: veff_core = self.get_veff (dm=dm_core)
