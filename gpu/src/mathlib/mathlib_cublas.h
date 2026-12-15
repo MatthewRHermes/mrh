@@ -60,8 +60,10 @@ namespace MATHLIB_NS {
     class PM_NS::PM * pm;
     
     std::vector<cublasHandle_t> my_handles;
-    cublasHandle_t * current_handle;
-    int current_handle_id;
+    // current handle, per host thread (set by set_handle())
+    static thread_local int current_id_;
+    int current_handle_id() const { return current_id_; }
+    cublasHandle_t * current_handle() { return (current_id_ < 0) ? nullptr : &(my_handles[current_id_]); }
     
 #if defined(_PROFILE_ML)
     ProfileML profile_;   // defined in mathlib.h, shared by every backend

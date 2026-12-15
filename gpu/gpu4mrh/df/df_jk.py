@@ -14,8 +14,71 @@ from gpu4mrh.lib.utils import patch_cpu_kernel, resolve_use_gpu
 from mrh.my_pyscf.gpu import libgpu
 from mrh.my_pyscf.gpu import eri_cache
 
-# Setting DEBUG = True will execute both CPU (original) and GPU (new) paths checking for consistency 
+# Setting DEBUG = True will execute both CPU (original) and GPU (new) paths checking for consistency
 import math
+
+# Skip the host read of the DF blocks (dfobj.loop) when they are all cached on the device.
+# Set False to always stream the host blocks (e.g. for timing comparisons).
+skip_cached_loop = True
+
+
+# Factorized K: a dm tagged (pyscf convention, lib.tag_array) with mo_coeff/mo_occ is D = F.F^T,
+# F = C.sqrt(occ) over occupied columns, and K is built from F at ~nao/r fewer flops. libgpu
+# takes F (nao, r) in place of the dense dm; untagged dms use the dense K. Set False to force dense.
+factorize_k = True
+factor_max_rank = 0.5 # dense K if r > factor_max_rank * nao
+factor_check_tol = 1e-10 # stale-tag guard: |D.x - F.(F^T.x)| <= tol * max(1, |D.x|)
+_probe_vec = {}
+
+def _dm_factors(dm, dms, nao, log):
+    '''K inputs for libgpu: a list of F (nao, r) Fortran-order factors with D_k = F_k.F_k^T, from
+    the mo_coeff/mo_occ tags of dm, or None (dense K) if dm is untagged or the factors do not
+    apply (complex, negative occupations, rank > factor_max_rank * nao, or tags that do not
+    reproduce dms: tags survive in-place updates of a tagged array, so they are checked).'''
+    mo_coeff = getattr(dm, 'mo_coeff', None)
+    mo_occ = getattr(dm, 'mo_occ', None)
+    if not factorize_k or mo_coeff is None or mo_occ is None: return None
+    mo_coeff = numpy.asarray(mo_coeff)
+    mo_occ = numpy.asarray(mo_occ)
+    if mo_coeff.dtype != numpy.float64 or mo_occ.dtype.kind not in 'fiu': return None
+    nset = len(dms)
+    nmo = mo_occ.shape[-1]
+    if mo_coeff.size != nset * nao * nmo or mo_occ.size != nset * nmo: return None # e.g. ROHF tags
+    mo_coeff = mo_coeff.reshape(nset, nao, nmo)
+    mo_occ = mo_occ.reshape(nset, nmo)
+    if numpy.any(mo_occ < -1e-12): return None # indefinite: not F.F^T
+    factors = []
+    for c, occ in zip(mo_coeff, mo_occ):
+        idx = occ > 0
+        if numpy.count_nonzero(idx) > factor_max_rank * nao: return None
+        f = c[:,idx] * numpy.sqrt(occ[idx])
+        if f.shape[1] == 0: f = numpy.zeros((nao, 1)) # D = 0
+        factors.append(numpy.asarray(f, order='F'))
+    x = _probe_vec.get(nao)
+    if x is None:
+        x = _probe_vec[nao] = numpy.random.default_rng(nao).standard_normal(nao)
+    for k, (d, f) in enumerate(zip(dms, factors)):
+        dx = d @ x
+        err = numpy.linalg.norm(dx - f @ (f.T @ x))
+        if err > factor_check_tol * max(1.0, numpy.linalg.norm(dx)):
+            log.warn('df_jk: mo_coeff/mo_occ tags do not reproduce dm %d (|err| = %.2e); dense K', k, err)
+            return None
+    return factors
+
+def _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, with_k, with_j, log):
+    '''All DF blocks from the device cache in a single libgpu call (no per-block Python loop).
+    Returns False, having launched nothing, if the cache cannot supply every block of
+    dfobj.loop(blksize); the caller then loops over the host blocks, which fills the cache.
+
+    Stale blocks are not possible here: DF.reset and garbage collection evict a dfobj's blocks
+    (mrh.my_pyscf.gpu.eri_cache), and LAS in-place rebuilds set update_dfobj, which libgpu
+    treats as a pending refresh (not cached).'''
+    if not skip_cached_loop or dfobj._cderi is None: return False # loop() would build it
+    nblk = libgpu.compute_get_jk_cached(gpu, blksize, dfobj.get_naoaux(), nao, nset,
+                                        dmtril, dms, int(with_k), id(dfobj), int(with_j))
+    if nblk < 0: return False
+    log.debug('df_jk: %d DF blocks of dfobj %#x from the device cache', nblk, id(dfobj))
+    return True
 
 def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
     gpu = resolve_use_gpu(dfobj)
@@ -53,33 +116,33 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
 
         vj = numpy.zeros_like(dmtril)
     else:
-        dmtril = numpy.zeros((nset, int(nao*(nao+1)/2))) # shouldn't have to do this; bug in libgpu side
-        vj = numpy.zeros((nset, int(nao*(nao+1)/2))) # shouldn't have to do this; bug in libgpu side
+        # placeholders: libgpu skips J (no dmtril push, no vj) when with_j=0
+        dmtril = numpy.zeros((nset, 0))
+        vj = numpy.zeros((nset, 0))
         
-    dms = [numpy.asarray(x, order='F') for x in dms]
+    factors = _dm_factors(dm, dms, nao, log) if (gpu and with_k) else None
+    if factors is not None:
+        log.debug('df_jk: factorized K, ranks %s of nao %d', [f.shape[1] for f in factors], nao)
+        dms = factors # libgpu: K input k is F (nao, r) instead of D (nao, nao)
+    else:
+        dms = [numpy.asarray(x, order='F') for x in dms]
     
     if not with_k:
         #t2 = (logger.process_clock(), logger.perf_counter())
 
 #        dms = [numpy.asarray(x, order='F') for x in dms]
-        count = 0
-        for eri1 in dfobj.loop():
-            #t6 = (logger.process_clock(), logger.perf_counter())
-            naux, nao_pair = eri1.shape
+        cached = gpu and _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, False, True, log)
+        for count, eri1 in ([] if cached else enumerate(dfobj.loop(blksize))):
+            naux = eri1.shape[0]
             if gpu:
-                #if count == 0:
                 libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, 0, count)
-                libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 0, count, id(dfobj))
+                libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 0, count, id(dfobj), 1)
             else:
                 rho = numpy.einsum('ix,px->ip', dmtril, eri1)
                 vj += numpy.einsum('ip,px->ix', rho, eri1)
 
-            #lib.logger.timer(dfobj, 'get_jk not with_k loop iteration',*t6)
-
-            count += 1
-
         if gpu:
-            libgpu.pull_get_jk(gpu, vj, vk, nao, nset, 0)
+            libgpu.pull_get_jk(gpu, vj, vk, nao, nset, 0, 1)
         #t3 = lib.logger.timer(dfobj, 'get_jk not with_k loop full',*t2)
 
 # Commented 2-19-2024 in favor of accelerated implementation below
@@ -138,77 +201,41 @@ def get_jk(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e-13):
         max_memory = dfobj.max_memory - lib.current_memory()[0]
         #blksize = max(4, int(min(dfobj.blockdim, max_memory*.22e6/8/nao**2)))
 #        blksize = dfobj.blockdim # hard-coded to constant size for now
-        buf = numpy.empty((2,blksize,nao,nao))
-        
-        count = 0
-        vj = numpy.zeros_like(dmtril) # redundant? 
+        if not gpu: buf = numpy.empty((2,blksize,nao,nao))
 
-        #t3 = lib.logger.timer(dfobj, 'get_jk with_k setup',*t2)
+        cached = gpu and _compute_cached(gpu, dfobj, blksize, nao, nset, dmtril, dms, True, with_j, log)
+        for count, eri1 in ([] if cached else enumerate(dfobj.loop(blksize))):
+            naux = eri1.shape[0]
 
-        load_eri = True
+            if gpu:
+                libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, naux, count)
+                libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 1, count, id(dfobj), int(with_j))
 
-        # load_eri = False doesn't offer benefit unless deep-copies and so on. disable for now
-#        if gpu:
-#            arg = numpy.array([-1, -1, -1, -1], dtype=numpy.int32)
-#            libgpu.get_dfobj_status(gpu, id(dfobj), arg)
-#            if arg[2] > -1: load_eri = False
+            else:
 
-        if load_eri:
-        
-            for eri1 in dfobj.loop(blksize): # how much time spent unnecessarily copying eri1 data?
-                #t6 = (logger.process_clock(), logger.perf_counter())
-                naux, nao_pair = eri1.shape
+                if with_j:
+                    rho = numpy.einsum('ix,px->ip', dmtril, eri1)
+                    vj += numpy.einsum('ip,px->ix', rho, eri1)
 
-                if gpu:
-                    #if count == 0:
-                    libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, naux, count)
-                    libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 1, count, id(dfobj))
-                
-                else:
-                
-                    if with_j:
-                        rho = numpy.einsum('ix,px->ip', dmtril, eri1)
-                        vj += numpy.einsum('ip,px->ix', rho, eri1)
-                    
-                    for k in range(nset):
-                        buf1 = buf[0,:naux]
-                        fdrv(ftrans, fmmm,
-                             buf1.ctypes.data_as(ctypes.c_void_p),
-                             eri1.ctypes.data_as(ctypes.c_void_p),
-                             dms[k].ctypes.data_as(ctypes.c_void_p),
-                             ctypes.c_int(naux), *rargs)
-                        
-                        buf2 = lib.unpack_tril(eri1, out=buf[1])
-                        vk[k] += lib.dot(buf1.reshape(-1,nao).T, buf2.reshape(-1,nao))
+                for k in range(nset):
+                    buf1 = buf[0,:naux]
+                    fdrv(ftrans, fmmm,
+                         buf1.ctypes.data_as(ctypes.c_void_p),
+                         eri1.ctypes.data_as(ctypes.c_void_p),
+                         dms[k].ctypes.data_as(ctypes.c_void_p),
+                         ctypes.c_int(naux), *rargs)
 
-                count+=1
-                #lib.logger.timer(dfobj, 'get_jk with_k loop iteration',*t6)
+                    buf2 = lib.unpack_tril(eri1, out=buf[1])
+                    vk[k] += lib.dot(buf1.reshape(-1,nao).T, buf2.reshape(-1,nao))
 
-        else:
-            
-            nblk = arg[2]
-            for count in range( arg[2] ):
-                #t6 = (logger.process_clock(), logger.perf_counter())
-                arg = numpy.array([-1, -1, count, -1], dtype=numpy.int32)
-                libgpu.get_dfobj_status(gpu, id(dfobj), arg)
-                naux = arg[0]
-                nao_pair = arg[1]
-
-                eri1 = numpy.zeros(1)
-                if count == 0: libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, naux, count)
-                libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj, vk, 1, count, id(dfobj))
-                
-                #lib.logger.timer(dfobj, 'get_jk with_k loop iteration',*t6)
-                
-        #t4 = lib.logger.timer(dfobj, 'get_jk with_k loop full',*t3)
         t1 = log.timer_debug1('jk', *t1)
 
         if gpu:
-            libgpu.pull_get_jk(gpu, vj, vk, nao, nset, 1)
+            libgpu.pull_get_jk(gpu, vj, vk, nao, nset, 1, int(with_j))
         #t5 = lib.logger.timer(dfobj, 'get_jk with_k pull',*t4)
         
     #t2 = (logger.process_clock(), logger.perf_counter())
-    if with_j: vj = lib.unpack_tril(vj, 1).reshape(dm_shape)
+    vj = lib.unpack_tril(vj, 1).reshape(dm_shape) if with_j else 0 # as pyscf.df.df_jk.get_jk
     if with_k: vk = vk.reshape(dm_shape)
     #lib.logger.timer(dfobj, 'get_jk finalize',*t2)
     logger.timer(dfobj, 'df vj and vk', *t0)
@@ -273,7 +300,7 @@ def get_jk_debug(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e
             
             #if count == 0:
             libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, 0, count)
-            libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj_tmp, vk_tmp, 0, count, id(dfobj))
+            libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj_tmp, vk_tmp, 0, count, id(dfobj), 1)
             
             rho = numpy.einsum('ix,px->ip', dmtril, eri1)
             vj += numpy.einsum('ip,px->ix', rho, eri1)
@@ -281,7 +308,7 @@ def get_jk_debug(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e
             count += 1
 
             
-        libgpu.pull_get_jk(gpu, vj_tmp, vk_tmp, nao, nset, 0)
+        libgpu.pull_get_jk(gpu, vj_tmp, vk_tmp, nao, nset, 0, 1)
         
         log.debug("vj= " + str(vj.shape))
         vj_err = 0.0
@@ -379,7 +406,7 @@ def get_jk_debug(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e
             #if gpu:
             #if count == 0:
             libgpu.init_get_jk(gpu, eri1, dmtril, blksize, nset, nao, naux, count)
-            libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj_tmp, vk_tmp, 1, count, id(dfobj))
+            libgpu.compute_get_jk(gpu, naux, nao, nset, eri1, dmtril, dms, vj_tmp, vk_tmp, 1, count, id(dfobj), int(with_j))
             if count == -1: quit()
 
             #else:
@@ -403,7 +430,7 @@ def get_jk_debug(dfobj, dm, hermi=1, with_j=True, with_k=True, direct_scf_tol=1e
             count+=1
 
         #if gpu:
-        libgpu.pull_get_jk(gpu, vj_tmp, vk_tmp, nao, nset, 1)
+        libgpu.pull_get_jk(gpu, vj_tmp, vk_tmp, nao, nset, 1, int(with_j))
             
         #log.debug("vj= ", vj.shape, " vk= ", vk.shape)
         log.debug("vj= "+str( vj.shape)+ " vk= " +str(vk.shape))

@@ -16,6 +16,13 @@
 DeviceComm::DeviceComm(DeviceContext & _ctx)
   : ctx(_ctx)
 {
+  reduce_threads = libgpu_env_threads("LIBGPU_REDUCE_THREADS");
+}
+
+void DeviceComm::set_reduce_threads(int val)
+{
+  reduce_threads = (val != 0);
+  if(ctx.verbose_level) printf("LIBGPU :: mgpu_reduce :: %s tree\n", reduce_threads ? "threaded" : "serial");
 }
 
 DeviceComm::~DeviceComm()
@@ -39,6 +46,38 @@ void DeviceComm::mgpu_bcast(std::vector<double *> d_ptr, double * h_ptr, size_t 
 
   for(int i=1; i<d_ptr.size(); ++i)
     ctx.pm->dev_memcpy_peer(d_ptr[i], i, d_ptr[0], 0, size);
+}
+
+/* ---------------------------------------------------------------------- */
+
+// one tree step: d_ptr[dest] += d_ptr[src] (copied into buf_ptr[dest]). The copy runs on src's
+// queue and blocks; vecadd is queued on dest. Only the calling thread's current device changes.
+
+void DeviceComm::reduce_pair(std::vector<double *> & d_ptr, std::vector<double *> & buf_ptr,
+                             int dest, int src, int N, bool blocking)
+{
+#if defined(_DEBUG_P2P)
+  printf("LIBGPU :: -- GPU-GPU Reduction  -- src %i(%p) --> dest %i(%p, %p)\n",
+         src, d_ptr[src], dest, buf_ptr[dest], d_ptr[dest]);
+#endif
+
+  size_t size = N * sizeof(double);
+
+  if(blocking) {
+    // need to ensure dest is done using buf
+    ctx.pm->dev_set_device(dest);
+    ctx.pm->dev_stream_wait();
+  }
+
+  // src initiates transfer
+
+  ctx.pm->dev_set_device(src);
+  ctx.pm->dev_memcpy_peer(buf_ptr[dest], dest, d_ptr[src], src, size);
+
+  // dest launches kernel
+
+  ctx.pm->dev_set_device(dest);
+  ctx.utils->vecadd(buf_ptr[dest], d_ptr[dest], N);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -78,32 +117,7 @@ void DeviceComm::mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N,
       int dest = nactive - 2;
       int src = nactive - 1;
       
-      if(d_ptr[src] && active[src]) {
-#if defined(_DEBUG_P2P)
-	printf("LIBGPU :: -- GPU-GPU Reduction  -- src %i(%p) --> dest %i(%p, %p)\n",
-	       src, d_ptr[src], dest, buf_ptr[dest], d_ptr[dest]);
-#endif
-	
-	if(blocking) {
-	  // need to ensure dest is done using buf
-	  
-	  ctx.pm->dev_set_device(dest);
-	  
-	  ctx.pm->dev_stream_wait();
-	}
-	
-	// src initiates transfer
-	
-	ctx.pm->dev_set_device(src);
-	
-	ctx.pm->dev_memcpy_peer(buf_ptr[dest],dest, d_ptr[src], src, size);
-	
-	// dest launches kernel
-	
-	ctx.pm->dev_set_device(dest); 
-	
-	ctx.utils->vecadd(buf_ptr[dest], d_ptr[dest], N);
-      }
+      if(d_ptr[src] && active[src]) reduce_pair(d_ptr, buf_ptr, dest, src, N, blocking);
       
       nactive--;
     }
@@ -118,37 +132,15 @@ void DeviceComm::mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N,
       
       int nsend = nactive - nrecv;
 
+      // pairs at one level touch disjoint devices: with reduce_threads, one host thread per pair
+      // (each selects its own device); the same pairs and additions either way -> bitwise identical
+#pragma omp parallel for num_threads(nsend) schedule(static,1) if(reduce_threads && nsend > 1)
       for(int i=0; i<nsend; ++i) {
 
 	int dest = i;
 	int src = nrecv + i;
 
-	if(d_ptr[src] && active[src]) {
-#if defined(_DEBUG_P2P)	
-	printf("LIBGPU :: -- GPU-GPU Reduction  -- src %i(%p) --> dest %i(%p, %p)\n",
-	       src, d_ptr[src], dest, buf_ptr[dest], d_ptr[dest]);
-#endif
-
-	  if(blocking) {
-	    // need to ensure dest is done using buf
-	    
-	    ctx.pm->dev_set_device(dest);
-	    
-	    ctx.pm->dev_stream_wait();
-	  }
-
-	  // src initiates transfer
-	  
-	  ctx.pm->dev_set_device(src);
-	  
-	  ctx.pm->dev_memcpy_peer(buf_ptr[dest], dest, d_ptr[src], src, size);
-
-	  // dest launches kernel
-	  
-	  ctx.pm->dev_set_device(dest); 
-	  
-	  ctx.utils->vecadd(buf_ptr[dest], d_ptr[dest], N);
-	}
+	if(d_ptr[src] && active[src]) reduce_pair(d_ptr, buf_ptr, dest, src, N, blocking);
       }
 
       nactive = nrecv;
@@ -164,30 +156,7 @@ void DeviceComm::mgpu_reduce(std::vector<double *> d_ptr, double * h_ptr, int N,
 	int dest = nrecv - 2;
 	int src = nrecv - 1;
 
-	if(d_ptr[src] && active[src]) {
-#if defined(_DEBUG_P2P)	
-	printf("LIBGPU :: -- GPU-GPU Reduction  -- src %i(%p) --> dest %i(%p, %p)\n",
-	       src, d_ptr[src], dest, buf_ptr[dest], d_ptr[dest]);
-#endif
-	  if(blocking) {
-	    // need to ensure dest is done using buf
-	    ctx.pm->dev_set_device(dest);
-	    
-	    ctx.pm->dev_stream_wait();
-	  }
-
-	  // src initiates transfer
-	  
-	  ctx.pm->dev_set_device(src);
-	  
-	  ctx.pm->dev_memcpy_peer(buf_ptr[dest], dest, d_ptr[src], src, size);
-
-	  // dest launches kernel
-	  
-	  ctx.pm->dev_set_device(dest); 
-	  
-	  ctx.utils->vecadd(buf_ptr[dest], d_ptr[dest], N);
-	}
+	if(d_ptr[src] && active[src]) reduce_pair(d_ptr, buf_ptr, dest, src, N, blocking);
 
 	nrecv--;
 	nactive--;

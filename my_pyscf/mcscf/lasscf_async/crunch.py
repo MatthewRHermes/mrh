@@ -102,6 +102,53 @@ class ImpuritySCF (scf.hf.SCF):
         ImpurityMole object.'''
         self.mol._update_space_(imporb_coeff, nelec_imp)
 
+    def _get_imporb_cderi_cpu (self, with_df, imporb_coeff):
+        '''Full-system DF 3-center integrals transformed into the impurity orbital basis
+        (compact/s2 storage), shape (naux, nimp*(nimp+1)//2)'''
+        nimp = imporb_coeff.shape[1]
+        _cderi = np.empty ((with_df.get_naoaux (), nimp*(nimp+1)//2), dtype=imporb_coeff.dtype)
+        ijmosym, mij_pair, moij, ijslice = ao2mo.incore._conc_mos (imporb_coeff, imporb_coeff,
+                                                                compact=True)
+        b0 = 0
+        for eri1 in with_df.loop ():
+            b1 = b0 + eri1.shape[0]
+            eri2 = _cderi[b0:b1]
+            eri2 = ao2mo._ao2mo.nr_e2 (eri1, moij, ijslice, aosym='s2', mosym=ijmosym, out=eri2)
+            b0 = b1
+        return _cderi
+
+    def _get_imporb_cderi_gpu (self, gpu, with_df, imporb_coeff):
+        '''GPU version of _get_imporb_cderi_cpu. It reuses the full-system DF blocks that
+        get_jk has already cached on the device(s), so nothing is read from with_df here.
+        Returns None, so that the caller falls back to the CPU path, if those cached blocks are
+        missing, have a pending update, or do not tile with_df the way compute_eri_impham
+        assumes (uniform blocks of with_df.blockdim; full-system nao).'''
+        from mrh.my_pyscf.gpu import libgpu
+        imporb_coeff = np.ascontiguousarray (imporb_coeff) # device code assumes C order
+        nao_s, nao_f = imporb_coeff.shape
+        naoaux = with_df.get_naoaux ()
+        blksize = with_df.blockdim
+        addr = id (with_df)
+        arg = np.array ([-1, -1, -1, -1], dtype=np.int32)
+        libgpu.get_dfobj_status (gpu, addr, arg)
+        nblk, update_pending = arg[2], arg[3]
+        if update_pending or nblk < 1: return None
+        nauxs = []
+        for count in range (nblk):
+            arg = np.array ([-1, -1, count, -1], dtype=np.int32)
+            libgpu.get_dfobj_status (gpu, addr, arg)
+            if arg[1] != nao_s*(nao_s+1)//2: return None
+            nauxs.append (int (arg[0]))
+        if sum (nauxs) != naoaux: return None
+        if any (n != blksize for n in nauxs[:-1]) or nauxs[-1] > blksize: return None
+        _cderi = np.empty ((naoaux, nao_f*(nao_f+1)//2), dtype=imporb_coeff.dtype)
+        libgpu.push_mo_coeff (gpu, imporb_coeff, nao_s*nao_f)
+        libgpu.init_eri_impham (gpu, naoaux, nao_f, 0)
+        for count, naux in enumerate (nauxs):
+            libgpu.compute_eri_impham (gpu, nao_s, nao_f, blksize, naux, count, addr, 0)
+        libgpu.pull_eri_impham (gpu, _cderi, naoaux, nao_f, 0)
+        return _cderi
+
     def _update_impham_1_(self, veff, dm1s, e_tot=None):
         '''Update energy_nuc (), get_hcore (), and the two-electron integrals in either _eri or
         with_df to correspond to the current full-system total energy, the current full-system
@@ -131,122 +178,35 @@ class ImpuritySCF (scf.hf.SCF):
                                             "supported)"))
         df_eris_mem_error = MemoryError (("Density-fitted two-electron integrals in asynchronous "
                                           "LASSCF (outcore algorithm is not yet supported"))
-        gpu = getattr(lib.param, 'use_gpu', None)
+        gpu = getattr (self.mol._las, 'use_gpu', None) # per-LAS handle, not the global default
 
         if getattr (mf, 'with_df', None) is not None:
-            from mrh.my_pyscf.gpu import libgpu
             # TODO: impurity outcore cderi
-            imporb_coeff=np.ascontiguousarray(imporb_coeff) 
-            #VA - 4/29/25
-            #you need to do this because imporb_coeff is input into the function is F-contiguous during recomb and C-contiguous during fragments 
-            #gpu code expects a c-contiguous
-            #this does not affect the cpu code because ```ao2mo.incore._conc_mos``` gives back moij which is necessarily in f-contiguous regardless of how imporb_coeff is to start with
-            if mf.mol.verbose>=lib.logger.DEBUG and gpu:
-                #do cpu
-                if not self._is_mem_enough (df_naux = mf.with_df.get_naoaux ()):
-                    raise df_eris_mem_error
-                _cderi = np.empty ((mf.with_df.get_naoaux (), nimp*(nimp+1)//2),
-                               dtype=imporb_coeff.dtype)
-                ijmosym, mij_pair, moij, ijslice = ao2mo.incore._conc_mos (imporb_coeff, imporb_coeff,
-                                                                        compact=True)
-                b0 = 0
-
-                log.debug("Doing CPU version of impham, nimp: " + str(nimp))
-                for eri1 in mf.with_df.loop ():
-                    b1 = b0 + eri1.shape[0]
-                    eri2 = _cderi[b0:b1]
-                    eri2 = ao2mo._ao2mo.nr_e2 (eri1, moij, ijslice, aosym='s2', mosym=ijmosym,out=eri2)
-                    b0 = b1
-                if getattr (self, 'with_df', None) is not None:
-                    self.with_df._cderi = _cderi
-                else:
-                    self._cderi = _cderi
-                    self._eri = np.dot (_cderi.conj ().T, _cderi)
-                #do gpu
-                naoaux = mf.with_df.get_naoaux()
-                nao_s, nao_f = imporb_coeff.shape
-                if getattr(self, 'with_df', None) is not None:
-                    _cderi_gpu = np.zeros ((mf.with_df.get_naoaux (), nao_f*(nao_f+1)//2),dtype=imporb_coeff.dtype)
-                    return_4c2eeri=False
-                else: 
-                    _eri_gpu=np.zeros((nao_f*(nao_f+1)//2,nao_f*(nao_f+1)//2), dtype = imporb_coeff.dtype)
-                    #VA -for some reason, beyond my comprehension, np.empty does not work, you must initialize it as np.zeros. 
-                    return_4c2eeri=True
-                blksize=mf.with_df.blockdim
-                libgpu.push_mo_coeff(gpu, imporb_coeff, nao_s*nao_f)
-                libgpu.init_eri_impham(gpu, naoaux, nao_f, return_4c2eeri)
-                 
-                for k, eri1 in enumerate(mf.with_df.loop(blksize)):pass;
-                for count in range(k+1): 
-                    arg = np.array([-1, -1, count, -1], dtype = np.int32)
-                    libgpu.get_dfobj_status(gpu, id(mf.with_df),arg)
-                    naux = arg[0]
-                    libgpu.compute_eri_impham (gpu, nao_s, nao_f, blksize, naux, count, id(mf.with_df), return_4c2eeri)
-                if return_4c2eeri:
-                    libgpu.pull_eri_impham(gpu, _eri_gpu, naoaux, nao_f, return_4c2eeri)
-                    #self._eri=_eri_gpu
-                else:
-                    libgpu.pull_eri_impham(gpu, _cderi_gpu, naoaux, nao_f, return_4c2eeri)
-                    #self._cderi=_cderi
-                if return_4c2eeri:
-                    if (np.allclose(_eri_gpu, self._eri)):  
-                        log.debug("Cholesky vectors updating correctly")
-                    else:
-                        log.debug("Cholesky vector issue")
-                        exit()
-                else:
-                    if (np.allclose(_cderi_gpu, _cderi)):  
-                        log.debug("Cholesky vectors updating correctly")
-                    else:
-                        log.debug("Cholesky vector issue")
-                        exit()
-
-            elif gpu and 0:
-                naoaux = mf.with_df.get_naoaux()
-                nao_s, nao_f = imporb_coeff.shape
-                if getattr(self, 'with_df', None) is not None:
-                    _cderi = np.zeros ((mf.with_df.get_naoaux (), nao_f*(nao_f+1)//2),dtype=imporb_coeff.dtype)
-                    return_4c2eeri=False
-                else: 
-                    _eri=np.zeros((nao_f*(nao_f+1)//2,nao_f*(nao_f+1)//2), dtype = imporb_coeff.dtype)
-                    return_4c2eeri=True
-                blksize=mf.with_df.blockdim
-                libgpu.push_mo_coeff(gpu, imporb_coeff, nao_s*nao_f)
-                libgpu.init_eri_impham(gpu, naoaux, nao_f, return_4c2eeri)
-                 
-                for k, eri1 in enumerate(mf.with_df.loop(blksize)):pass;
-                for count in range(k+1): 
-                    arg = np.array([-1, -1, count, -1], dtype = np.int32)
-                    libgpu.get_dfobj_status(gpu, id(mf.with_df),arg)
-                    naux = arg[0]
-                    libgpu.compute_eri_impham (gpu, nao_s, nao_f, blksize, naux, count, id(mf.with_df), return_4c2eeri)
-                if return_4c2eeri:
-                    libgpu.pull_eri_impham(gpu, _eri, naoaux, nao_f, return_4c2eeri)
-                    self._eri=_eri
-                else:
-                    libgpu.pull_eri_impham(gpu, _cderi, naoaux, nao_f, return_4c2eeri)
-                    self._cderi=_cderi
-            else:         
-                if not self._is_mem_enough (df_naux = mf.with_df.get_naoaux ()):
-                    raise df_eris_mem_error
-                _cderi = np.empty ((mf.with_df.get_naoaux (), nimp*(nimp+1)//2),
-                               dtype=imporb_coeff.dtype)
-                ijmosym, mij_pair, moij, ijslice = ao2mo.incore._conc_mos (imporb_coeff, imporb_coeff,
-                                                                        compact=True)
-                b0 = 0
-
-                log.debug("Doing CPU version of impham, nimp: " + str(nimp))
-                for eri1 in mf.with_df.loop ():
-                    b1 = b0 + eri1.shape[0]
-                    eri2 = _cderi[b0:b1]
-                    eri2 = ao2mo._ao2mo.nr_e2 (eri1, moij, ijslice, aosym='s2', mosym=ijmosym,out=eri2)
-                    b0 = b1
-                if getattr (self, 'with_df', None) is not None:
-                    self.with_df._cderi = _cderi
-                else:
-                    self._cderi = _cderi
-                    self._eri = np.dot (_cderi.conj ().T, _cderi)
-
+            if not self._is_mem_enough (df_naux = mf.with_df.get_naoaux ()):
+                raise df_eris_mem_error
+            _cderi = None
+            # The GPU path produces the 3-center form for every impurity: DF fragment impurities
+            # use it directly, and the non-DF pair impurities built in combine.py contract it
+            # into 4-center integrals below, exactly as the CPU path does.
+            if gpu:
+                _cderi = self._get_imporb_cderi_gpu (gpu, mf.with_df, imporb_coeff)
+                if _cderi is None:
+                    log.debug ("Impurity cderi: full-system DF blocks not usable on device; "
+                               "using CPU path")
+            if _cderi is None or log.verbose >= logger.DEBUG1:
+                _cderi_cpu = self._get_imporb_cderi_cpu (mf.with_df, imporb_coeff)
+                if _cderi is not None:
+                    err = np.amax (np.abs (_cderi - _cderi_cpu))
+                    log.debug1 ("Impurity cderi GPU vs CPU max abs diff = %e", err)
+                    if err > 1e-8:
+                        raise RuntimeError (("GPU impurity cderi disagrees with CPU "
+                                             "(max abs diff = {})").format (err))
+                _cderi = _cderi_cpu
+            if getattr (self, 'with_df', None) is not None:
+                self.with_df._cderi = _cderi
+            else:
+                self._cderi = _cderi
+                self._eri = np.dot (_cderi.conj ().T, _cderi)
         else:
             if getattr (mf, '_eri', None) is None:
                 if not mf._is_mem_enough ():
@@ -258,7 +218,7 @@ class ImpuritySCF (scf.hf.SCF):
         t0 = log.timer ("Two-electron integrals in embedding subspace", *t0)
         # External mean-field; potentially spin-broken
         h1s = mf.get_hcore ()[None,:,:] + veff
-        h1s = np.dot (imporb_coeff.conj ().T, np.dot (h1s, imporb_coeff)).transpose (1,0,2)
+        h1s = imporb_coeff.conj ().T @ h1s @ imporb_coeff
         self._imporb_h1 = h1s.sum (0) / 2
         self._imporb_h1_sz = (h1s[0] - h1s[1]) / 2
         self._imporb_h0 = e_tot 
@@ -285,7 +245,7 @@ class ImpuritySCF (scf.hf.SCF):
         dm2 -= np.multiply.outer (dm1, dm1)
         dm2 += np.multiply.outer (dm1s[0], dm1s[0]).transpose (0,3,2,1)
         dm2 += np.multiply.outer (dm1s[1], dm1s[1]).transpose (0,3,2,1)
-        dm1s = np.dot (mo_dm, np.dot (dm1s, mo_dm.conj ().T)).transpose (1,0,2)
+        dm1s = mo_dm @ dm1s @ mo_dm.conj ().T
         dm1s += (mo_docc @ mo_docc.conj ().T)[None,:,:]
         vj, vk = self.get_jk (dm=dm1s)
         veff = vj.sum (0)[None,:,:] - vk
@@ -362,7 +322,7 @@ def _fake_h_for_fast_casci(casscf, mo, eris):
     hcore = h1.sum (1)
     energy_core += np.einsum('ij,rji->r', core_dm, hcore)
     energy_core += eris.vhf_c[:ncore,:ncore].trace ()
-    h1eff = np.tensordot (mo_cas.conj (), np.dot (h1, mo_cas), axes=((0),(2))).transpose (1,2,0,3)
+    h1eff = np.tensordot (mo_cas.conj (), h1 @ mo_cas, axes=((0),(2))).transpose (1,2,0,3)
     h1eff += eris.vhf_c[None,None,ncore:nocc,ncore:nocc]
     mc.get_h1eff = lambda *args: (h1eff, energy_core)
 
@@ -661,7 +621,7 @@ class ImpuritySolver ():
         veff_core = vj - vk*.5
         e2_core = ((veff_core @ mo_core) * mo_core.conj ()).sum ()
         h1_rs = self.get_hcore_rs ()
-        e1_core = np.tensordot (np.dot (h1_rs.sum (1), mo_core), mo_core[:,:].conj (), axes=2)
+        e1_core = np.tensordot (h1_rs.sum (1) @ mo_core, mo_core[:,:].conj (), axes=2)
         h1_rs = self.get_hcore_rs () + veff_core[None,None,:,:]
         h1_rs = lib.einsum ('rsij,ip,jq->rspq', h1_rs, mo_cas.conj (), mo_cas)
         e1_cas = (h1_rs * casdm1rs).sum ((1,2,3))
@@ -674,6 +634,9 @@ class ImpuritySolver ():
 
     def get_vj_ext (self, mo_ext, dm1rs_ext, bmPu=None):
         output_shape = list (dm1rs_ext.shape[:-2]) + [self.mol.nao (), self.mol.nao ()]
+        if not np.any (dm1rs_ext):
+            # e.g. single-state LAS: the state-shift density is identically zero
+            return np.zeros (output_shape, dtype=dm1rs_ext.dtype)
         dm1 = dm1rs_ext.reshape (-1, mo_ext.shape[1], mo_ext.shape[1])
         if bmPu is not None:
             log = logger.new_logger (self, self.verbose)
@@ -685,13 +648,16 @@ class ImpuritySolver ():
             t_vj = log.timer("vj ext", *t_vj)    
         else: # Safety case: AO-basis SCF driver
             imporb_coeff = self.mol.get_imporb_coeff ()
-            dm1 = np.dot (mo_ext, np.dot (dm1, mo_ext.conj().T)).transpose (1,0,2)
+            dm1 = mo_ext @ dm1 @ mo_ext.conj().T
             vj = self.mol._las._scf.get_j (dm=dm1)
-            vj = np.dot (imporb_coeff.conj ().T, np.dot (vj, imporb_coeff)).transpose (1,0,2)
+            vj = imporb_coeff.conj ().T @ vj @ imporb_coeff
         return vj.reshape (*output_shape) 
 
     def get_vk_ext (self, mo_ext, dm1rs_ext, bmPu=None):
         output_shape = list (dm1rs_ext.shape[:-2]) + [self.mol.nao (), self.mol.nao ()]
+        if not np.any (dm1rs_ext):
+            # e.g. single-state LAS: the state-shift density is identically zero
+            return np.zeros (output_shape, dtype=dm1rs_ext.dtype)
         dm1 = dm1rs_ext.reshape (-1, mo_ext.shape[1], mo_ext.shape[1])
         imporb_coeff = self.mol.get_imporb_coeff ()
         if bmPu is not None:
@@ -702,10 +668,10 @@ class ImpuritySolver ():
             vk = np.tensordot (vuiP, biPu, axes=((-3,-1),(-1,-2)))
             t_vk = log.timer("vk ext", *t_vk)    
         else: # Safety case: AO-basis SCF driver
-            dm1 = np.dot (mo_ext, np.dot (dm1, mo_ext.conj().T)).transpose (1,0,2)
+            dm1 = mo_ext @ dm1 @ mo_ext.conj().T
             #vk = self.mol._las._scf.get_k (dm=dm1) 
             _,vk = self.mol._las._scf.get_jk (dm=dm1) #TODO: for gpu run, this has to be written as get_k (it is now written as get_jk)
-            vk = np.dot (imporb_coeff.conj ().T, np.dot (vk, imporb_coeff)).transpose (1,0,2)
+            vk = imporb_coeff.conj ().T @ vk @ imporb_coeff
         return vk.reshape (*output_shape)
             
     def get_hcore_rs (self):
@@ -736,7 +702,7 @@ class ImpurityCASSCF (mcscf.mc1step.CASSCF, ImpuritySolver):
         ''' inject the stateshift h1 into envs '''
         mou = mo @ u[:,self.ncore:][:,:self.ncas]
         h1_stateshift = self.get_hcore_rs () - self.get_hcore ()[None,None,:,:]
-        h1_stateshift = np.tensordot (mou.conj ().T, np.dot (h1_stateshift, mou),
+        h1_stateshift = np.tensordot (mou.conj ().T, h1_stateshift @ mou,
                                    axes=((1),(2))).transpose (1,2,0,3)
         envs['h1_stateshift'] = h1_stateshift
         return super().update_casdm (mo, u, fcivec, e_cas, eris, envs=envs)
@@ -937,7 +903,7 @@ class ImpurityLASPSCF_HessianOperator (laspscf.LASPSCF_HessianOperator):
     def _init_ham_(self, h2eff_sub, veff):
         laspscf.LASPSCF_HessianOperator._init_ham_(self, h2eff_sub, veff)
         las, mo_coeff, ncore, nocc = self.las, self.mo_coeff, self.ncore, self.nocc
-        h1rs = np.dot (las.get_hcore_rs (), mo_coeff)
+        h1rs = las.get_hcore_rs () @ mo_coeff
         h1rs = np.tensordot (mo_coeff.conj (), h1rs, axes=((0),(2))).transpose (1,2,0,3)
         hcore = mo_coeff.conj ().T @ las.get_hcore () @ mo_coeff
         dh1rs = h1rs - hcore[None,None,:,:]
@@ -986,7 +952,7 @@ class ImpurityLASPSCF_HessianOperator (laspscf.LASPSCF_HessianOperator):
             self, kappa1, odm1s, ocm2, tdm1rs, tcm2, veff_prime
         )
         h1rs = self.h1rs - self.h1s[None,:,:,:]
-        odm1rs = -np.dot (self.dm1rs, kappa1)
+        odm1rs = -(self.dm1rs @ kappa1)
         odm1rs += odm1rs.transpose (0,1,3,2)
         edm1rs = odm1rs + tdm1rs
         for w, h, d in zip (self.weights, h1rs, edm1rs):
@@ -1030,7 +996,7 @@ class ImpurityLASPSCF (laspscf.LASPSCFNoSymm, ImpuritySolver):
         ncore, ncas = self.ncore, self.ncas
         nocc = ncore + ncas
         mo_cas = mo_coeff[:,ncore:nocc]
-        dh1_rs = np.dot (self.get_hcore_rs () - self.get_hcore ()[None,None,:,:], mo_cas)
+        dh1_rs = (self.get_hcore_rs () - self.get_hcore ()[None,None,:,:]) @ mo_cas
         dh1_rs = np.tensordot (mo_coeff.conj (), dh1_rs, axes=((0),(2))).transpose (1,2,0,3)
         casdm1rs = self.states_make_casdm1s (ci=ci)
         f = np.zeros ((nmo,nmo), dtype=gorb.dtype)
@@ -1048,7 +1014,7 @@ class ImpurityLASPSCF (laspscf.LASPSCFNoSymm, ImpuritySolver):
     def h1e_for_las (self, mo_coeff=None, **kwargs):
         h1e_fr = laspscf.LASPSCFNoSymm.h1e_for_las (self, mo_coeff=mo_coeff, **kwargs)
         ncas_sub = kwargs.get ('ncas_sub', self.ncas_sub)
-        dh1_rs = np.dot (self.get_hcore_rs () - self.get_hcore ()[None,None,:,:], mo_coeff)
+        dh1_rs = (self.get_hcore_rs () - self.get_hcore ()[None,None,:,:]) @ mo_coeff
         dh1_rs = np.tensordot (mo_coeff.conj (), dh1_rs, axes=((0),(2))).transpose (1,2,0,3)
         for ix in range (len (ncas_sub)):
             i = sum (ncas_sub[:ix])
@@ -1073,7 +1039,7 @@ class ImpurityLASPSCF (laspscf.LASPSCFNoSymm, ImpuritySolver):
         nao, nmo = mo_coeff.shape
         nocc = ncore + ncas
         mo_cas = mo_coeff[:,ncore:nocc]
-        dh1_rs = np.dot (self.get_hcore_rs () - self.get_hcore ()[None,None,:,:], mo_cas)
+        dh1_rs = (self.get_hcore_rs () - self.get_hcore ()[None,None,:,:]) @ mo_cas
         dh1_rs = np.tensordot (mo_cas.conj (), dh1_rs, axes=((0),(2))).transpose (1,2,0,3)
         enuc_r = self.energy_nuc_r ()
         for ix, (h, d) in enumerate (zip (dh1_rs, casdm1rs)):
