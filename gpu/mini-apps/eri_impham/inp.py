@@ -35,13 +35,13 @@ print(mf.with_df.get_naoaux())
 mf.run()
 #mf.mo_coeff=np.random.random((mol.nao,mol.nao))
 if N:
-    las=LASSCF(mf, (1,1),(1,1),verbose=4)
-    if gpu_run: las=LASSCF(mf, (1,1),(1,1),verbose=4,use_gpu=gpu,output=output_file)
+    las=LASSCF(mf, (1,1),(1,1))
+    if gpu_run: las=LASSCF(mf, (1,1),(1,1),use_gpu=gpu)
     las.set_fragments_([(0,),(1,)],mf.mo_coeff)
     mo_coeff=mf.mo_coeff
 else:
-    las=LASSCF(mf, list((2,)*nfrags),list((2,)*nfrags),verbose=4)#, use_gpu=gpu)
-    if gpu_run:las=LASSCF(mf, list((2,)*nfrags),list((2,)*nfrags), use_gpu=gpu,verbose=4)
+    las=LASSCF(mf, list((2,)*nfrags),list((2,)*nfrags))#, use_gpu=gpu)
+    if gpu_run:las=LASSCF(mf, list((2,)*nfrags),list((2,)*nfrags), use_gpu=gpu)
     frag_atom_list=[list(range(1+4*nfrag,3+4*nfrag)) for nfrag in range(nfrags)]
     ncas,nelecas,guess_mo_coeff=avas.kernel(mf, ["C 2pz"])
     mo_coeff=las.set_fragments_(frag_atom_list, guess_mo_coeff)

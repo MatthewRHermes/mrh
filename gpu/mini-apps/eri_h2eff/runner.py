@@ -40,7 +40,7 @@ else:
 mf = scf.RHF(mol).density_fit()
 mf.run()
 
-las = LASSCF(mf, list((2,) * nfrags), list((2,) * nfrags), verbose=4)
+las = LASSCF(mf, list((2,) * nfrags), list((2,) * nfrags))
 frag_atom_list = [list(range(1 + 4 * frag, 3 + 4 * frag)) for frag in range(nfrags)]
 ncas, nelecas, guess_mo_coeff = avas.kernel(mf, ["C 2pz"])
 mo_coeff = las.set_fragments_(frag_atom_list, guess_mo_coeff)

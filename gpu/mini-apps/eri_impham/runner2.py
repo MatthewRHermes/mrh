@@ -104,7 +104,7 @@ def tester (las, imporb_coeff, return_4c2eeri=True):
         print("we are done!!! commit and good night")
 
 
-if gpu_run:las=LASSCF(mf, list((2,)*nfrags),list((2,)*nfrags), use_gpu=gpu,verbose=4)
+if gpu_run:las=LASSCF(mf, list((2,)*nfrags),list((2,)*nfrags), use_gpu=gpu)
 frag_atom_list=[list(range(1+4*nfrag,3+4*nfrag)) for nfrag in range(nfrags)]
 ncas,nelecas,guess_mo_coeff=avas.kernel(mf, ["C 2pz"])
 mo_coeff=las.set_fragments_(frag_atom_list, guess_mo_coeff)
