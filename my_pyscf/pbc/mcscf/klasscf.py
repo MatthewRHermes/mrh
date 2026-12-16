@@ -588,6 +588,8 @@ def get_grad_orb(klas, mo_coeff=None, ci=None, h2eff_sub=None,
     _check_shape(casdm2, (ncastot,) * 4, label="casdm2")
     casdm1s = klas.make_casdm1s(ci=ci)
     _check_shape(casdm1s, (2, ncastot, ncastot), label="casdm1s")
+    # Subtract the mean field already included in the k-diagonal potential.
+    casdm1s = _cell_average_dm1s(casdm1s, nkpts)
     casdm1 = casdm1s.sum(0)
     casdm2 -= np.multiply.outer(casdm1, casdm1)
     casdm2 += np.multiply.outer(casdm1s[0], casdm1s[0],).transpose(0, 3, 2, 1)
