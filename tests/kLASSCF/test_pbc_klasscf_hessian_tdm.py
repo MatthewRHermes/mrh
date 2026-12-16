@@ -133,8 +133,8 @@ class KnownValues(unittest.TestCase):
             tdm1rs, tdm1rs.swapaxes(-1, -2).conj(),
         )
 
-    def test_transition_cumulant_uses_stored_state_average_casdm1s(self):
-        """Build the transition cumulant with the stored state-averaged one-RDM."""
+    def test_transition_cumulant_uses_cell_averaged_mean_field(self):
+        """Differentiate the cell-averaged mean-field subtraction."""
         operator = make_operator()
         trial = np.array([[0.3j], [0.4]], dtype=np.complex128)
         ci1 = [[trial], [trial.copy()]]
@@ -208,20 +208,23 @@ class KnownValues(unittest.TestCase):
             -exchange.conj().transpose(1, 0, 3, 2)
         )
 
-        tdm1s = expected_tdm1rs[0]
+        tdm1s = np.stack([np.kron(np.eye(2), (a + b) / 2)
+                          for a, b in zip(tdm1s_0, tdm1s_1)])
+        dm1s = np.stack([np.kron(np.eye(2), (d[:2, :2] + d[2:, 2:]) / 2)
+                         for d in operator.casdm1s])
         expected_tcm2 = np.array(expected_tdm2, copy=True)
         expected_tcm2 -= np.multiply.outer(
-            tdm1s.sum(axis=0), operator.casdm1s.sum(axis=0),
+            tdm1s.sum(axis=0), dm1s.sum(axis=0),
         )
         expected_tcm2 -= np.multiply.outer(
-            operator.casdm1s.sum(axis=0), tdm1s.sum(axis=0),
+            dm1s.sum(axis=0), tdm1s.sum(axis=0),
         )
         for spin in range(2):
             expected_tcm2 += np.multiply.outer(
-                tdm1s[spin], operator.casdm1s[spin],
+                tdm1s[spin], dm1s[spin],
             ).transpose(0, 3, 2, 1)
             expected_tcm2 += np.multiply.outer(
-                operator.casdm1s[spin], tdm1s[spin],
+                dm1s[spin], tdm1s[spin],
             ).transpose(0, 3, 2, 1)
 
         np.testing.assert_allclose(tdm1rs, expected_tdm1rs)

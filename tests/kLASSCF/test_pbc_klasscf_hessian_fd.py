@@ -395,6 +395,38 @@ class KnownValuesKLASSCFHessianFiniteDifference(unittest.TestCase):
         self.assertLess(ci_orbital_error, 2e-7)
         self.assertLess(orbital_ci_error, 2e-7)
 
+    def test_charged_orbital_and_coupled_derivatives(self):
+        for charge in (1, -1):
+            with self.subTest(charge=charge):
+                neutral = self.klas
+                las = mcscf.KLASSCF(neutral._scf, 2, (1, 1),
+                                   kmesh=neutral.kmesh, charge=charge)
+                mo = self.mo_coeff
+                ci = las.get_init_guess_ci(mo, eri_cas=las.get_h2cas(mo))
+                ugg = las.get_ugg(mo_coeff=mo, ci=ci)
+                hop = las.get_hop(mo_coeff=mo, ci=ci, ugg=ugg)
+                np.testing.assert_allclose(
+                    hop.get_grad(), las.get_grad(mo_coeff=mo, ci=ci, ugg=ugg),
+                    atol=1e-9,
+                )
+                direction = _make_orbital_direction(las, ("active-virtual",), 17)
+                step = 1e-5
+                plus, minus = [
+                    klasscf._fixed_ci_energies(
+                        las, displaced, ci, las.get_h2cas(displaced))[0].real
+                    for displaced in (_rotate_mos(mo, direction, step),
+                                      _rotate_mos(mo, direction, -step))
+                ]
+                gradient = las.get_grad_orb(mo_coeff=mo, ci=ci)
+                analytic = np.vdot(gradient, direction).real / las.nkpts
+                self.assertAlmostEqual(analytic, (plus - minus) / (2 * step),
+                                       delta=1e-8)
+                comparison = self.__class__(
+                    "test_coupled_hessian_blocks_match_finite_differences")
+                comparison.klas, comparison.mo_coeff, comparison.ci = las, mo, ci
+                comparison.ugg, comparison.hop = ugg, hop
+                comparison.test_coupled_hessian_blocks_match_finite_differences()
+
     def test_zero_trial_vector_gives_a_zero_hessian_response(self):
         """Return an exact zero response for a zero trial, guarded or not."""
         zero = np.zeros(self.ugg.nvar_tot, dtype=np.complex128)
