@@ -108,6 +108,14 @@ class KnownValues (unittest.TestCase):
         with mock.patch.object(df_jk, 'factorize_k', False):
             vj, vk, used = self._get_jk(dfobj, dm)
             self.assertFalse(used)
+        # full rank (r = nao) even when factor_max_rank allows it: libgpu would read F as D
+        full = _tagged_dm(nao, (nao,), seed=9)
+        full = lib.tag_array(full[0], mo_coeff=full.mo_coeff[0], mo_occ=full.mo_occ[0])
+        with mock.patch.object(df_jk, 'factor_max_rank', 1.0), self.subTest('full_rank'):
+            vj_ref, vk_ref = _cpu_get_jk(dfobj, full)
+            vj, vk, used = self._get_jk(dfobj, full)
+            self.assertFalse(used)
+            self.assertAlmostEqual(abs(vk - vk_ref).max(), 0, 10)
 
     def test_refresh_after_update (self):
         # LAS rebuilds impurity DF integrals in place and sets update_dfobj: the device refreshes
