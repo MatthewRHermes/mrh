@@ -125,7 +125,7 @@ void DeviceJk::stage_inputs(double * dmtril, py::list & _dms_list, int nset, int
       py::buffer_info info_dms = _dms.request();
       const int r = (info_dms.ndim == 2) ? (int) info_dms.shape[1] : -1;
       if(info_dms.ndim != 2 || info_dms.shape[0] != nao || r < 1 || r > nao) {
-	printf("LIBGPU :: get_jk :: K input %i must be (nao, nao) or (nao, r) with 0 < r < nao; nao= %i\n",k,nao);
+	printf("LIBGPU :: get_jk :: K input %i must be (nao, nao) or (nao, r) with 0 < r < nao (r = nao is read as dense D); nao= %i\n",k,nao);
 	exit(1);
       }
       src[k] = static_cast<double*>(info_dms.ptr);
