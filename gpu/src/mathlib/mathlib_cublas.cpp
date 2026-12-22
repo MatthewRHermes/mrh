@@ -4,11 +4,14 @@
 
 using namespace MATHLIB_NS;
 
+thread_local int MATHLIB::current_id_ = -1;
+
 // ----------------------------------------------------------------
 
 MATHLIB::MATHLIB(class PM_NS::PM * pm_)
 {
   pm = pm_;
+  current_id_ = -1;
 }
 
 // ----------------------------------------------------------------
@@ -49,8 +52,7 @@ int MATHLIB::create_handle()
 
 void MATHLIB::set_handle(int id)
 {
-  current_handle = &(my_handles[id]);
-  current_handle_id = id;
+  current_id_ = id;
 }
 
 // ----------------------------------------------------------------
@@ -59,22 +61,21 @@ void MATHLIB::set_handle()
 {
   int id = pm->dev_get_device();
   
-  current_handle = &(my_handles[id]);
-  current_handle_id = id;
+  current_id_ = id;
 }
 
 // ----------------------------------------------------------------
 
 cublasHandle_t * MATHLIB::get_handle()
 {  
-  return current_handle;
+  return current_handle();
 }
 
 // ----------------------------------------------------------------
 
 void MATHLIB::destroy_handle()
 {
-  int id = current_handle_id;
+  int id = current_handle_id();
   
   cublasDestroy(my_handles[id]);
   my_handles[id] = NULL;
@@ -141,7 +142,7 @@ void MATHLIB::axpy(const int * n,
 #endif
 //TODO: add profiling lines related things
 
-  cublasHandle_t * h = current_handle;
+  cublasHandle_t * h = current_handle();
   
 #ifdef _SINGLE_PRECISION
   cublasSaxpy (*h , *n, alpha, x, *incx, y, *incy);   
@@ -175,7 +176,7 @@ void MATHLIB::gemv_batch(const char * transa,
 					*batchCount, *strideA, *strideX, *strideY));
 #endif
   
-  cublasHandle_t * h = current_handle;
+  cublasHandle_t * h = current_handle();
   
   cublasOperation_t ta;
   
@@ -214,7 +215,7 @@ void MATHLIB::gemv(const char * transa,
   profile_.record(ProfileML::gemv(transa, *m, *n, *lda, *incx, *incy, *alpha, *beta));
 #endif
  
-  cublasHandle_t * h = current_handle;
+  cublasHandle_t * h = current_handle();
   
   cublasOperation_t ta;
   
@@ -251,7 +252,7 @@ void MATHLIB::gemm(const char * transa, const char * transb,
   profile_.record(ProfileML::gemm(transa, transb, *m, *n, *k, *lda, *ldb, *ldc, *alpha, *beta));
 #endif
   
-  cublasHandle_t * h = current_handle;
+  cublasHandle_t * h = current_handle();
   
   cublasOperation_t ta, tb;
   
@@ -296,7 +297,7 @@ void MATHLIB::gemm_batch(const char * transa, const char * transb,
 					*batchCount, *strideA, *strideB, *strideC));
 #endif
   
-  cublasHandle_t * h = current_handle;
+  cublasHandle_t * h = current_handle();
 
   cublasOperation_t ta, tb;
   

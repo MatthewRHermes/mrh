@@ -13,6 +13,8 @@
 
 using namespace PM_NS;
 
+thread_local int PM::current_id_ = -1;
+
 PM::PM()
 {
   int num_devices = dev_num_devices();
@@ -30,6 +32,7 @@ PM::PM()
   }
 
   hipSetDevice(0);
+  current_id_ = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -198,8 +201,7 @@ void PM::dev_set_device(int id)
   hipSetDevice(id);
   _HIP_CHECK_ERRORS();
 
-  current_queue = &(my_queues[id]);
-  current_queue_id = id;
+  current_id_ = id;
 
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_set_devices()\n");
@@ -218,7 +220,7 @@ int PM::dev_get_device()
   hipGetDevice(&id);
   _HIP_CHECK_ERRORS();
 
-  current_queue_id = id; // matches whatever hipGetDevice() returns
+  // the current queue (current_id_) is set only by dev_set_device()/dev_set_queue()
 
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_get_device() : id= %i\n",id);
@@ -243,7 +245,7 @@ void * PM::dev_malloc(size_t N, std::string name, const char * file, int line)
   hipError err = hipGetLastError();
   if(err != hipSuccess) {
     printf("LIBGPU :: Error : PM::dev_malloc() failed to allocate %lu bytes for name= %s on device %i from file= %s line= %i\n",
-	   N,name.c_str(),current_queue_id,file,line);
+	   N,name.c_str(),current_queue_id(),file,line);
     print_mem_summary();
     exit(1);
   }
@@ -266,12 +268,12 @@ void * PM::dev_malloc_async(size_t N, std::string name, const char * file, int l
   profile_memory(N, name, PROFILE_MEM_MALLOC);
   
   void * ptr;
-  hipMallocAsync((void**) &ptr, N, *current_queue);
+  hipMallocAsync((void**) &ptr, N, *current_queue());
   
   hipError err = hipGetLastError();
   if(err != hipSuccess) {
     printf("LIBGPU :: Error : PM::dev_malloc() failed to allocate %lu bytes for name= %s on device %i from file= %s line= %i\n",
-	   N,name.c_str(),current_queue_id,file,line);
+	   N,name.c_str(),current_queue_id(),file,line);
     print_mem_summary();
     exit(1);
   }
@@ -299,7 +301,7 @@ void * PM::dev_malloc_async(size_t N, hipStream_t &, std::string names, const ch
   hipError err = hipGetLastError();
   if(err != hipSuccess) {
     printf("LIBGPU :: Error : PM::dev_malloc() failed to allocate %lu bytes for name= %s on device%i from file= %s line= %i\n",
-	   N,name.c_str(),current_queue_id,file,line);
+	   N,name.c_str(),current_queue_id(),file,line);
     print_mem_summary();
     exit(1);
   }
@@ -358,7 +360,7 @@ void PM::dev_free_async(void * ptr, std::string name)
   
   profile_memory(0, name, PROFILE_MEM_FREE);
   
-  if(ptr) hipFreeAsync(ptr, *current_queue);
+  if(ptr) hipFreeAsync(ptr, *current_queue());
   _HIP_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -424,7 +426,7 @@ int PM::dev_push_async(void * d_ptr, void * h_ptr, size_t N)
   printf("Inside PM::dev_push_async()\n");
 #endif
   
-  hipMemcpyAsync(d_ptr, h_ptr, N, hipMemcpyHostToDevice, *current_queue);
+  hipMemcpyAsync(d_ptr, h_ptr, N, hipMemcpyHostToDevice, *current_queue());
   _HIP_CHECK_ERRORS2();
   
 #ifdef _DEBUG_PM
@@ -476,7 +478,7 @@ void PM::dev_pull_async(void * d_ptr, void * h_ptr, size_t N)
   printf("Inside PM::dev_pull_async()\n");
 #endif
   
-  hipMemcpyAsync(h_ptr, d_ptr, N, hipMemcpyDeviceToHost, *current_queue);
+  hipMemcpyAsync(h_ptr, d_ptr, N, hipMemcpyDeviceToHost, *current_queue());
   _HIP_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -524,7 +526,7 @@ void PM::dev_memcpy_peer_async(void * d_ptr, int dest, void * s_ptr, int src, si
   printf("Inside PM::dev_memcpy_peer_async()\n");
 #endif
   
-  hipMemcpyPeerAsync(d_ptr, dest, s_ptr, src, N, *current_queue);
+  hipMemcpyPeerAsync(d_ptr, dest, s_ptr, src, N, *current_queue());
   _HIP_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -594,7 +596,7 @@ int PM::dev_stream_create()
 #if 1
   // just return id of current main stream
 
-  int id = current_queue_id;
+  int id = current_queue_id();
 #else
   hipStream_t s;
 
@@ -621,7 +623,7 @@ void PM::dev_stream_create(hipStream_t & s)
 #endif
 
 #if 1
-  s = *current_queue;
+  s = *current_queue();
 #else
   hipStreamCreate(&s);
   _HIP_CHECK_ERRORS();
@@ -645,7 +647,7 @@ void PM::dev_stream_destroy()
 #if 1
 
 #else
-  int id = current_queue_id;
+  int id = current_queue_id();
   
   hipStreamDestroy(my_queues[id]);
   _HIP_CHECK_ERRORS();
@@ -686,7 +688,7 @@ void PM::dev_stream_wait()
   printf("Inside PM::dev_stream_wait()\n");
 #endif
   
-  hipStreamSynchronize(*current_queue);
+  hipStreamSynchronize(*current_queue());
   _HIP_CHECK_ERRORS();
   
 #ifdef _DEBUG_PM
@@ -718,8 +720,7 @@ void PM::dev_set_queue(int id)
   printf("Inside PM::dev_set_queue()\n");
 #endif
 
-  current_queue = &(my_queues[id]);
-  current_queue_id = id;
+  current_id_ = id;
 
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_set_queue()\n");
@@ -734,7 +735,7 @@ hipStream_t * PM::dev_get_queue()
   printf("Inside PM::dev_get_queue()\n");
 #endif
 
-  hipStream_t * q = current_queue;
+  hipStream_t * q = current_queue();
   
 #ifdef _DEBUG_PM
   printf(" -- Leaving PM::dev_get_queue()\n");
@@ -774,7 +775,7 @@ void PM::dev_profile_next(const char * label)
 #if defined (_PROFILE_PM_MEM)
 void PM::profile_memory(size_t N, std::string name_, int mode)
 {
-  std::string name = name_ + "-" + std::to_string(current_queue_id);
+  std::string name = name_ + "-" + std::to_string(current_queue_id());
   //  printf("PM::dev_malloc()  name= %s\n",name.c_str());
 
   auto it_ = std::find(profile_mem_name.begin(), profile_mem_name.end(), name);
