@@ -50,7 +50,9 @@ def _dm_factors(dm, dms, nao, log):
     factors = []
     for c, occ in zip(mo_coeff, mo_occ):
         idx = occ > 0
-        if numpy.count_nonzero(idx) > factor_max_rank * nao: return None
+        r = numpy.count_nonzero(idx)
+        # libgpu reads a (nao, nao) K input as the dense D, so a full-rank factor must go dense
+        if r > factor_max_rank * nao or r >= nao: return None
         f = c[:,idx] * numpy.sqrt(occ[idx])
         if f.shape[1] == 0: f = numpy.zeros((nao, 1)) # D = 0
         factors.append(numpy.asarray(f, order='F'))
