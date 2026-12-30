@@ -13,13 +13,16 @@ KLASPDFTMolecularComparisonTests: nk=3 kLASPDFT versus molecular LASPDFT
 using transferred GDF integrals, orbitals and CI. The molecular calculation
 uses periodic supercell AOs and translated copies of the primitive grid to
 match the density and quadrature; energies agree within 1e-8 Ha per cell.
+The same state with complex active orbitals (complex 1-RDM) must agree as well.
 """
 
+import copy
 import unittest
 from unittest import mock
 from types import SimpleNamespace
 
 import numpy as np
+from scipy import linalg
 
 from pyscf import dft, lib
 from pyscf.pbc import gto, scf
@@ -643,6 +646,18 @@ class KLASPDFTMolecularComparisonTests(unittest.TestCase):
 
         mo, _, ci, las = unpack_klas(klas)
         self.assertAlmostEqual(las.e_tot / nk, klas.e_tot.real, delta=1e-8)
+        # The same state in complex active orbitals: mo -> mo U, c -> U^+ c U^*
+        rng = np.random.default_rng(1)
+        x = rng.standard_normal((2, 2, 2))
+        x = x[0] + 1j * x[1]
+        u = linalg.expm(0.6 * (x - x.conj().T))
+        rotated = copy.copy(klas)
+        rotated.mo_coeff = np.array(klas.mo_coeff, dtype=complex)
+        rotated.mo_coeff[:, :, :2] = rotated.mo_coeff[:, :, :2] @ u
+        rotated.ci = [[u.conj().T @ c @ u.conj()] for c, in klas.ci]
+        dm1s = klaspdft_helper.make_one_casdm1s_klas(rotated)
+        self.assertGreater(abs(dm1s.imag).max(), 0.01)
+
         supercell = k2gamma.get_phase(cell, kpts, kmesh)[0]
         translations = k2gamma.translation_vectors_for_kmesh(cell, kmesh)
 
@@ -662,6 +677,13 @@ class KLASPDFTMolecularComparisonTests(unittest.TestCase):
                                        delta=1e-8)
                 self.assertAlmostEqual((molecular.e_tot-molecular.e_ot) / nk,
                                        (periodic.e_tot-periodic.e_ot).real, delta=1e-8)
+
+                complex_gauge = pbc_mcpdft.KLASSCF(rotated, functional, grids_level=1)
+                complex_gauge.kernel()
+                self.assertAlmostEqual(molecular.e_tot / nk, complex_gauge.e_tot.real,
+                                       delta=1e-8)
+                self.assertAlmostEqual(molecular.e_ot / nk, complex_gauge.e_ot.real,
+                                       delta=1e-8)
 
 
 if __name__ == "__main__":

@@ -54,8 +54,9 @@ def make_one_casdm12_klas(klas, ci=None, state=0):
         ci: Fragment CI vectors indexed as ci[ifrag][state]; defaults to klas.ci.
         state: Rootspace index; defaults to 0.
     Returns:
-        casdm1s: Alpha/beta 1-RDMs, shape (2, ncastot, ncastot), using <p^+ q>.
-        casdm2: Spin-summed 2-RDM, shape (ncastot,) * 4.
+        casdm1s: Alpha/beta 1-RDMs, shape (2, ncastot, ncastot), using <q^+ p>
+            as the PDFT density and cumulant code expects.
+        casdm2: Spin-summed 2-RDM <p^+ r^+ s q>, shape (ncastot,) * 4.
         Both use fragment orbital order, with ncastot = sum(klas.ncas_sub).
     """
     
@@ -69,7 +70,9 @@ def make_one_casdm12_klas(klas, ci=None, state=0):
         verbose=getattr(klas, "verbose", 0),
     )
 
+    # The product-state solver returns <p^+ q>.
     casdm1s = np.asarray(solver.make_rdm1s(ci_state, ncas_sub, nelecas_sub),)
+    casdm1s = casdm1s.swapaxes(-1, -2)
     casdm2 = np.asarray(solver.make_rdm2(ci_state, ncas_sub, nelecas_sub),)
 
     ncastot = int(ncas_sub.sum())
@@ -87,7 +90,7 @@ def make_one_casdm1s_klas(klas, ci=None, state=0):
         ci: Fragment CI vectors indexed as ci[ifrag][state]; defaults to klas.ci.
         state: Rootspace index; defaults to 0.
     Returns:
-        casdm1s: Alpha/beta 1-RDMs, shape (2, ncastot, ncastot),
+        casdm1s: Alpha/beta 1-RDMs <q^+ p>, shape (2, ncastot, ncastot),
             where ncastot = sum(klas.ncas_sub).
     """
     return make_one_casdm12_klas(klas, ci=ci, state=state)[0]
