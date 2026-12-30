@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from pyscf import lib
+
 from mrh.my_pyscf.pbc.util.orth import meta_lowdin_orbitals
 from mrh.my_pyscf.pbc.util.orth import orthogonality_check
 
@@ -99,6 +101,67 @@ def _active_occupations(mo_occ, nkpts, nmo, ncore, ncas):
     return list(mo_occ[:, ncore:ncore+ncas])
 
 
+def _align_degenerate_bands(energies, occupations, overlaps, tol=1e-4):
+    '''
+    Rotations that remove the arbitrary mixing of degenerate active bands.
+
+    Diagonalizing the Fock matrix does not define the orbitals of a degenerate
+    band. Their mixture then changes between k-points and between runs, and so do
+    the Wannier orbitals. Here each group of degenerate bands is matched to the
+    same fragment local orbitals at every k-point where the group occurs.
+    args:
+        energies: np.ndarray (nkpts, ncas)
+            Band energies, increasing within each occupation.
+        occupations: np.ndarray (nkpts, ncas)
+            Bands with different occupations are never mixed.
+        overlaps: np.ndarray (nkpts, nlo, ncas)
+            Overlap of the fragment local orbitals with the active bands.
+        tol: float
+            Neighboring bands closer than this (Hartree) are degenerate. It must
+            exceed the error of the SCF orbital energies.
+    returns:
+        rotations: np.ndarray (nkpts, ncas, ncas)
+            Unitary matrices, equal to the identity outside degenerate groups.
+        failed: list of (k, start, stop)
+            Groups without a usable set of local orbitals; these are not rotated.
+    '''
+    nkpts, _, ncas = overlaps.shape
+    rotations = np.zeros((nkpts, ncas, ncas), dtype=overlaps.dtype)
+    rotations[:] = np.eye(ncas)
+    groups = {}
+    for k in range(nkpts):
+        separate = ((np.diff(energies[k]) > tol)
+                    | (np.diff(occupations[k]) != 0))
+        edges = np.concatenate(([0], np.flatnonzero(separate) + 1, [ncas]))
+        for start, stop in zip(edges[:-1], edges[1:]):
+            if stop - start > 1:
+                groups.setdefault((int(start), int(stop)), []).append(k)
+
+    failed = []
+    for (start, stop), ks in groups.items():
+        # The projector onto the group does not depend on the mixing. Pick the
+        # local orbitals with the largest remaining weight, one per band.
+        block = overlaps[ks][:, :, start:stop]
+        weight = np.einsum('kpi,kqi->pq', block, block.conj())
+        references = []
+        for _ in range(stop - start):
+            diagonal = weight.diagonal().real
+            # AO order resolves ties, for example between equivalent atoms.
+            pivot = np.flatnonzero(diagonal >= diagonal.max() * (1 - 1e-6))[0]
+            references.append(pivot)
+            if diagonal[pivot] > 1e-12:
+                weight = weight - (np.outer(weight[:, pivot], weight[pivot])
+                                   / diagonal[pivot])
+        for k, overlap in zip(ks, block[:, references]):
+            u, svals, vh = np.linalg.svd(overlap)
+            if svals[-1] < 1e-6:
+                failed.append((k, start, stop))
+                continue
+            # Makes the overlap with the references Hermitian and positive.
+            rotations[k, start:stop, start:stop] = (u @ vh).conj().T
+    return rotations, failed
+
+
 def localize_init_guess(klas, frag_atoms=None, mo_coeff=None, spin=None, 
                         lo_coeff=None,fock=None, mo_occ=None, freeze_cas_spaces=True,
                         frags_by_AOs=False, smults_f=None, nelec_f=None, 
@@ -118,7 +181,9 @@ def localize_init_guess(klas, frag_atoms=None, mo_coeff=None, spin=None,
     projection onto the same unit-cell orbital space.
     After Fock canonicalization, each active band is phase-aligned to the same
     fragment local orbital at every k-point. This removes arbitrary eigenvector
-    phases before constructing Wannier orbitals.
+    phases before constructing Wannier orbitals. Degenerate active bands are first
+    rotated among themselves to match the same local orbitals at every k-point,
+    because their mixing is otherwise arbitrary.
     
     By default ``align_phases`` enables core phase alignment, active phase
     alignment, virtual phase alignment, and virtual stabilization together.
@@ -166,8 +231,9 @@ def localize_init_guess(klas, frag_atoms=None, mo_coeff=None, spin=None,
         align_active_phases: bool or None, optional, (default: None)
             Make the overlap of each active band with a fixed fragment local
             orbital real and positive at every k-point. The reference is chosen
-            to maximize its smallest overlap across the k-points. This fixes
-            phases only; it does not mix bands or optimize Wannier spreads.
+            to maximize its smallest overlap across the k-points. Only bands
+            that are degenerate at a k-point (within 1e-4 Ha) are mixed, see
+            _align_degenerate_bands. Wannier spreads are not optimized.
             These phases can vary with k and therefore change the Wannier
             fragment spaces and the LAS energy at fixed CI. This option fixes
             the initial Wannier gauge; it is not a visualization operation.
@@ -298,6 +364,8 @@ def localize_init_guess(klas, frag_atoms=None, mo_coeff=None, spin=None,
     umat = np.zeros((nkpts, nmo, nmo), dtype=mo_out.dtype)
     svals_out = []
     fragment_overlaps = []
+    band_energies = np.zeros((nkpts, ncas))
+    band_occupations = np.zeros((nkpts, ncas))
 
     for k in range(nkpts):
         c_act = mo_coeff[k, :, ncore:nocc]
@@ -339,6 +407,8 @@ def localize_init_guess(klas, frag_atoms=None, mo_coeff=None, spin=None,
             energy, rotation = np.linalg.eigh(fock_block)
             energy_order = np.argsort(energy)
             c_local[:, idx] = c_local[:, idx] @ rotation[:, energy_order]
+            band_energies[k, idx] = energy[energy_order]
+        band_occupations[k] = localized_occ
 
         if align_active_phases:
             fragment_overlaps.append(ortho_lo.conj().T @ ovlp[k] @ c_local)
@@ -350,13 +420,23 @@ def localize_init_guess(klas, frag_atoms=None, mo_coeff=None, spin=None,
 
     if align_active_phases and ncas:
         overlaps = np.asarray(fragment_overlaps)
+        rotations, failed = _align_degenerate_bands(
+            band_energies, band_occupations, overlaps)
+        for k, start, stop in failed:
+            lib.logger.warn(klas, "Degenerate active bands %d-%d at k-point %d have no "
+                            "common local orbitals; their mixing is arbitrary",
+                            start, stop - 1, k)
+        overlaps = overlaps @ rotations
+        mo_out[:, :, ncore:nocc] = mo_out[:, :, ncore:nocc] @ rotations
+        umat[:, :, ncore:nocc] = umat[:, :, ncore:nocc] @ rotations
         # Use one reference per band across the entire mesh. Choosing the
         # largest projection independently at each k can introduce sign jumps.
         scores = np.min(np.abs(overlaps), axis=0)
         best = np.max(scores, axis=0)
         # Resolve numerical ties by fragment order, independently of the
-        # arbitrary phases or rotations of the input active orbitals.
-        references = np.argmax(scores >= best[None, :] * (1 - 1e-10), axis=0)
+        # arbitrary phases or rotations of the input active orbitals. Equivalent
+        # atoms differ by the SCF error, so the tie tolerance must exceed it.
+        references = np.argmax(scores >= best[None, :] * (1 - 1e-6), axis=0)
         anchors = overlaps[:, references, np.arange(ncas)]
         if np.any(np.abs(anchors) < 1e-12):
             raise ValueError(

@@ -69,6 +69,47 @@ def _grid_ao2mo_kpts(cell, ao, mo_coeff, non0tab=None,
     return mo
 
 
+def _contract_pair_cumulant(grid2amo, cascm2, kconserv):
+    """Contract orbital pairs grouped by the momentum they transfer."""
+    nkpts, ngrids, ncas = grid2amo.shape
+    pair_size = ncas * ncas
+    right_width = nkpts * pair_size
+    dtype = np.result_type(grid2amo.dtype, cascm2.dtype)
+    result = np.zeros(ngrids, dtype=dtype)
+    if not ncas or not ngrids:
+        return result
+    values = np.ascontiguousarray(grid2amo.transpose(0, 2, 1))
+    values_conj = values.conj()
+
+    # Left pairs with the same momentum transfer share their right partners.
+    # Key by the complete lookup row so irregular k-point lists also work.
+    groups = {}
+    for k1, k2 in np.ndindex(nkpts, nkpts):
+        groups.setdefault(tuple(kconserv[k1, k2]), []).append((k1, k2))
+
+    for partners, pairs in groups.items():
+        k1s, k2s = np.asarray(pairs).T
+        left_width = len(pairs) * pair_size
+        if nkpts == 1:
+            kernel = cascm2[0, 0, 0].reshape(left_width, right_width)
+        else:
+            blocks = cascm2[k1s, k2s].reshape(len(pairs), nkpts, pair_size, pair_size)
+            kernel = np.ascontiguousarray(blocks.transpose(0, 2, 1, 3))
+            kernel = kernel.reshape(left_width, right_width)
+        left_bra, left_ket = values_conj[k1s], values[k2s]
+        right_ket = values[np.asarray(partners)]
+        # Keep each grid-dependent pair array and GEMM result within 16 MiB.
+        grid_block = max(1, (16 * 1024**2) // (max(left_width, right_width) * dtype.itemsize))
+        for start in range(0, ngrids, grid_block):
+            points = slice(start, start + grid_block)
+            left = (left_bra[:, :, None, points] * left_ket[:, None, :, points])
+            right = (values_conj[:, :, None, points] * right_ket[:, None, :, points])
+            left = left.reshape(left_width, -1)
+            right = right.reshape(right_width, -1)
+            result[points] += np.einsum("pg,pg->g", kernel.T @ left, right)
+    return result
+
+
 def get_ontop_pair_density_kpts(ot, rho, ao, cascm2, mo_cas,
         kconserv, deriv=0, non0tab=None):
     r'''
@@ -162,46 +203,9 @@ def get_ontop_pair_density_kpts(ot, rho, ao, cascm2, mo_cas,
     # Pi = rho_alpha * rho_beta
     Pi[0] += rho[0, 0] * rho[1, 0]
 
-    # Time for the connected parts:
-    Pi_connected = np.zeros(ngrids, dtype=dtype,)
-
-    # for k1, k2, k3 in kpts_helper.loop_kkk(nkpts):
-    #     k4 = kconserv[k1, k2, k3]
-    #     # phi1[g,x] * phi2[g,y] : result shape (ngrids, ncas, ncas)
-    #     phi1H = grid2amo[k1].conj()
-    #     phi2H = grid2amo[k2]
-    #     gridkern_left = (phi1H[:, :, None] * phi2H[:, None, :])
-    #     # phi13g,x] * phi4[g,y] : result shape (ngrids, ncas, ncas)
-    #     phi3 = grid2amo[k3].conj()
-    #     phi4 = grid2amo[k4]
-    #     gridkern_right = (phi3[:, :, None] * phi4[:, None, :])
-    #     cm2_k = cascm2[k1, k2, k3]
-
-    #     # wrk[g,x,y] = sum_{u,v} phi[u,k1]^* * phi[v,k2] * Lambda[u,v,x,y]
-    #     wrk = np.tensordot(gridkern_left, cm2_k, axes=((1, 2), (0, 1)),)
-
-    #     #     = sum_{x,y} wrk[g,x,y] * phi[x,k3]^* * phi[y,k4]
-    #     Pi_connected += (gridkern_right * wrk).sum(axis=(1, 2))
-
-    for k1 in range(nkpts):
-        phi1H = grid2amo[k1].conj()
-        for k2 in range(nkpts):
-            phi2H = grid2amo[k2]
-            gridkern_left = (phi1H[:, :, None] * phi2H[:, None, :])
-            for k3 in range(nkpts):
-                k4 = kconserv[k1, k2, k3]
-                cm2_k = cascm2[k1, k2, k3]
-                # wrk[g,x,y] = sum_{u,v} phi[u,k1]^* * phi[v,k2] * Lambda[u,v,x,y]
-                wrk = np.tensordot(gridkern_left, cm2_k, axes=((1, 2), (0, 1)),)
-                phi3 = grid2amo[k3].conj()
-                phi4 = grid2amo[k4]
-                gridkern_right = (phi3[:, :, None] * phi4[:, None, :])
-                #     = sum_{x,y} wrk[g,x,y] * phi[x,k3]^* * phi[y,k4]
-                Pi_connected += (gridkern_right * wrk).sum(axis=(1, 2))
-
-    # Don't forget to normalize it by number of k-points.
-    Pi[0] += (Pi_connected / (2.0 * nkpts**2))
-    t0 = logger.timer_debug1 (ot, 'otpd takes: ', *t0)
+    Pi_connected = _contract_pair_cumulant(grid2amo, cascm2, kconserv)
+    Pi[0] += Pi_connected / (2.0 * nkpts**2)
+    logger.timer_debug1(ot, 'otpd takes: ', *t0)
 
     if rho_reshape:
         rho = np.squeeze(rho, 1)
