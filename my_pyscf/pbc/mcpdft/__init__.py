@@ -250,7 +250,7 @@ def _validate_klas_pdft_input(klas, method):
     Sanity check function for the k-LASCI- or k-LASSCF-PDFT.
     """
 
-    from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCINoSymm, PBCLASCITransSymm
+    from mrh.my_pyscf.pbc.mcscf.klasci import PBCLASCINoSymm
     from mrh.my_pyscf.pbc.mcscf.klasscf import PBCLASSCFNoSymm
 
     if method == "KLASCI":
@@ -264,10 +264,6 @@ def _validate_klas_pdft_input(klas, method):
     if not valid:
         msg = f"mcpdft.{method} requires an existing {method} object"
         raise TypeError(msg)
-    
-    if isinstance(klas, PBCLASCITransSymm) or getattr(klas, "trans_sym", False):
-        msg = "translation-packed kLAS-PDFT is not implemented"
-        raise NotImplementedError(msg)
     
     if klas.nroots != 1:
         raise NotImplementedError("kLAS-PDFT currently supports one root")
