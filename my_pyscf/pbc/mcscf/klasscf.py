@@ -130,8 +130,11 @@ class KLASSCF_UnitaryGroupGenerators(MolecularLASSCF_UnitaryGroupGenerators):
         self.ci = ci
         super().__init__(klas, mo_coeff, ci)
 
-    def _init_orb(self, klas, mo_coeff, ci):
-        """Build the k-diagonal and projected active-active coordinates."""
+    def _init_external_orb(self, klas):
+        """Build the masks of the k-diagonal coordinates outside active-active.
+
+        Returns the boolean mask of orbitals that are not frozen.
+        """
         self.ncore = klas.ncore
         ncore = self.ncore
         ncas = klas.ncas
@@ -157,7 +160,14 @@ class KLASSCF_UnitaryGroupGenerators(MolecularLASSCF_UnitaryGroupGenerators):
             orb_idx, (self.nkpts, self.nmo, self.nmo),
         ).copy()
         self.nfrz_orb_idx = self.uniq_orb_idx.copy()
+        return nonfrozen
 
+    def _init_orb(self, klas, mo_coeff, ci):
+        """Build the k-diagonal and projected active-active coordinates."""
+        nonfrozen = self._init_external_orb(klas)
+        ncore = self.ncore
+        ncas = klas.ncas
+        nocc = ncore + ncas
         mo_phase = self._mo_phase_input
         if mo_phase is None:
             mo_phase = getattr(klas, "mo_phase", None)
@@ -1684,42 +1694,16 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
         self._Horb_diag_matvec_cache = np.array(diagonal, copy=True)
         return diagonal
 
-    def _get_Horb_diag_external(self):
-        """Return analytic diagonals for block-MO external rotations.
+    def _get_external_diagonal_integrals(self, casdm1_kpts, dtype):
+        """Integral contractions entering the external orbital diagonal.
 
-        This is the momentum-resolved counterpart of the molecular
-        core-active, core-virtual, and active-virtual diagonal formulas. It
-        follows the complex periodic construction in mc1step.gen_g_hop
-        but contracts only the (p,u,p,u) elements needed by the diagonal,
-        rather than materializing its three large hdm2 tensors.
-
-        The returned vector follows the external prefix of the UGG ordering.
-        Active-active coordinates are handled separately.
+        Returns vhf_c (nk,nmo,nmo), j_pc and k_pc (nk,nmo,ncore), jkcaa
+        (nk,nocc,ncas) and hdm2_diag (nk,nmo,ncas).
         """
-        cached = getattr(self, "_Horb_diag_external_cache", None)
-        if cached is not None:
-            return np.array(cached, copy=True)
-
-        nkpts = self.nkpts
-        nmo = self.nmo
-        ncore = self.ncore
-        nocc = self.nocc
-        ncas = self.ncas
-        active = slice(ncore, nocc)
-        dtype = np.result_type(
-            self.hcore.dtype, self.h1s.dtype, self.dm1s.dtype,
-            self.fock1.dtype, self.casdm2.dtype, np.complex128,
-        )
-
-        dm1 = np.asarray(self.dm1s.sum(axis=0), dtype=dtype)
-        casdm1_kpts = dm1[:, active, active]
+        nkpts, nmo, ncore = self.nkpts, self.nmo, self.ncore
+        nocc, ncas = self.nocc, self.ncas
         vhf_c = np.asarray(self.eris.vhf_c, dtype=dtype)
         _check_shape(vhf_c, (nkpts, nmo, nmo), label="vhf_c")
-        # The spin average is J[D] - K[D]/2, which is the spin-free potential
-        # entering the periodic CASSCF diagonal even when the stored LASSCF
-        # effective potentials are spin resolved.
-        vhf_ca = (self.h1s[0] + self.h1s[1]) / 2.0 - self.hcore
-
         j_pc = np.asarray(self.eris.j_pc, dtype=dtype)
         k_pc = np.asarray(self.eris.k_pc, dtype=dtype)
         _check_shape(j_pc, (nkpts, nmo, ncore), label="j_pc")
@@ -1791,6 +1775,44 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
                 hdm2_diag[k] += np.einsum(
                     "pwxp,uwxu->pu", paap, dm2, optimize=True,
                 ).conj()
+        return vhf_c, j_pc, k_pc, jkcaa, hdm2_diag
+
+    def _get_Horb_diag_external(self):
+        """Return analytic diagonals for block-MO external rotations.
+
+        This is the momentum-resolved counterpart of the molecular
+        core-active, core-virtual, and active-virtual diagonal formulas. It
+        follows the complex periodic construction in mc1step.gen_g_hop
+        but contracts only the (p,u,p,u) elements needed by the diagonal,
+        rather than materializing its three large hdm2 tensors.
+
+        The returned vector follows the external prefix of the UGG ordering.
+        Active-active coordinates are handled separately.
+        """
+        cached = getattr(self, "_Horb_diag_external_cache", None)
+        if cached is not None:
+            return np.array(cached, copy=True)
+
+        nkpts = self.nkpts
+        nmo = self.nmo
+        ncore = self.ncore
+        nocc = self.nocc
+        ncas = self.ncas
+        active = slice(ncore, nocc)
+        dtype = np.result_type(
+            self.hcore.dtype, self.h1s.dtype, self.dm1s.dtype,
+            self.fock1.dtype, self.casdm2.dtype, np.complex128,
+        )
+
+        dm1 = np.asarray(self.dm1s.sum(axis=0), dtype=dtype)
+        casdm1_kpts = dm1[:, active, active]
+        # The spin average is J[D] - K[D]/2, which is the spin-free potential
+        # entering the periodic CASSCF diagonal even when the stored LASSCF
+        # effective potentials are spin resolved.
+        vhf_ca = (self.h1s[0] + self.h1s[1]) / 2.0 - self.hcore
+
+        vhf_c, j_pc, k_pc, jkcaa, hdm2_diag = (
+            self._get_external_diagonal_integrals(casdm1_kpts, dtype))
 
         hdiag = np.zeros((nkpts, nmo, nmo), dtype=dtype)
         for k in range(nkpts):
@@ -3260,8 +3282,22 @@ def _optimizer_metric(klas, ugg):
     return np.ones(ugg.nvar_tot, dtype=float)
 
 
+# The functions below use full active-space tensors unless the klas object
+# defines a method of the same purpose (see klasscf_transsym).
+
+def _get_optimizer_eris(klas, mo_coeff):
+    """Active-space integrals carried between macroiterations."""
+    hook = getattr(klas, "_get_optimizer_eris", None)
+    if hook is not None:
+        return hook(mo_coeff)
+    return klas.get_h2cas(mo_coeff)
+
+
 def _make_keyframe_densities(klas, mo_coeff, ci):
     """Build CI/AO densities and the periodic effective potential."""
+    hook = getattr(klas, "_make_keyframe_densities", None)
+    if hook is not None:
+        return hook(mo_coeff, ci)
     casdm1frs = klas.states_make_casdm1s_sub(ci=ci)
     casdm1s_sub = klas.make_casdm1s_sub(
         ci=ci, casdm1frs=casdm1frs,
@@ -3284,6 +3320,9 @@ def ci_cycle(
     This is the synchronous LASSCF CI refresh, not the outer product-state
     fixed-point solver used by standalone k-LASCI.
     """
+    hook = getattr(klas, "_ci_cycle", None)
+    if hook is not None:
+        return hook(mo_coeff, ci0, veff_kpts, h2eff, casdm1frs, log)
     h1eff = klas.h1e_for_las(
         mo_coeff=mo_coeff,
         ci=ci0,
@@ -3320,6 +3359,9 @@ def ci_cycle(
 
 def _fixed_ci_energies(klas, mo_coeff, ci, h2eff):
     """Evaluate root energies without optimizing the product-state CI."""
+    hook = getattr(klas, "_fixed_ci_energies", None)
+    if hook is not None:
+        return hook(mo_coeff, ci, h2eff)
     h1eff, energy_core = klas.h1e_for_cas(
         mo_coeff=mo_coeff, ncas=klas.ncas, ncore=klas.ncore,
     )
@@ -3650,7 +3692,7 @@ def kernel(
     previous_macro_energy = None
     total_microiterations = 0
 
-    h2eff = klas.get_h2cas(mo_coeff)
+    h2eff = _get_optimizer_eris(klas, mo_coeff)
     lap("initial get_h2cas")
     if ci is None or any(
             roots is None or any(c is None for c in roots) for roots in ci):
@@ -3709,6 +3751,8 @@ def kernel(
         ugg = klas.get_ugg(mo_coeff=mo_coeff, ci=ci)
         metric = _optimizer_metric(klas, ugg)
         lap("get_ugg + metric")
+        # Free the integrals of the previous keyframe before building new ones.
+        final_hop = None
         final_hop = klas.get_hop(
             mo_coeff=mo_coeff, ci=ci, ugg=ugg,
             casdm1frs=casdm1frs, h2eff=h2eff,
@@ -4056,22 +4100,27 @@ def kLASSCF(
         charged_spin=None, charged_spin_mult=None):
     """Create a periodic LASSCF macro/micro optimizer.
 
-    Charge +1 removes one active electron from ref_cell and charge -1 adds
-    one. Supply neutral per-cell occupations in nelecas.
+    trans_sym=True returns PBCLASSCFTransSymm, which shares one CI vector
+    between all cells. ref_cell selects its reference cell.
 
-    Translation-adapted response equations are not implemented, so the public
-    optimizer requires ``trans_sym=False``.
+    Charge +1 removes one active electron from ref_cell and charge -1 adds
+    one. Supply neutral per-cell occupations in nelecas. A localized charge
+    makes the cells unequal, so it requires trans_sym=False.
     """
-    if trans_sym:
-        raise NotImplementedError(
-            "translation-adapted k-LASSCF optimization is not implemented"
-        )
+    if trans_sym and charge:
+        raise ValueError("charged k-LASSCF requires trans_sym=False")
     klas = kLASCI(
         kmf, ncas, nelecas, ncore=ncore, spin_mult=spin_mult,
         kmesh=kmesh, kpts=kpts, trans_sym=False,
-        ref_cell=ref_cell, charge=charge, charged_spin=charged_spin,
-        charged_spin_mult=charged_spin_mult,
+        ref_cell=0 if trans_sym else ref_cell, charge=charge,
+        charged_spin=charged_spin, charged_spin_mult=charged_spin_mult,
     )
+    if trans_sym:
+        # Imported here because klasscf_transsym imports this module.
+        from mrh.my_pyscf.pbc.mcscf.klasscf_transsym import PBCLASSCFTransSymm
+        klas.__class__ = PBCLASSCFTransSymm
+        klas.set_ref_cell(ref_cell)
+        return klas.check_trans_symm()
     klas.__class__ = PBCLASSCFNoSymm
     return klas
 

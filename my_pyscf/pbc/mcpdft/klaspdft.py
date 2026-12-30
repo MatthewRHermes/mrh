@@ -71,11 +71,15 @@ def get_klas_mcpdft_child_class(klas, ot, grids_level=None,
         A new kLAS-PDFT object.  Calling ``kernel`` evaluates PDFT without
         rerunning the underlying LASCI or LASSCF optimization.
     """
+    pdft_class = _kLASPDFT
+    if getattr(klas, "trans_sym", False):
+        from mrh.my_pyscf.pbc.mcpdft.klaspdft_transsym import _kLASPDFTTransSymm
+        pdft_class = _kLASPDFTTransSymm
     mc_class = klas.__class__
     mc_doc = mc_class.__doc__ or "No docstring for kLAS parent method"
 
-    class PDFT(_kLASPDFT, mc_class):
-        __doc__ = mc_doc + "\n\n" + _kLASPDFT.__doc__
+    class PDFT(pdft_class, mc_class):
+        __doc__ = mc_doc + "\n\n" + pdft_class.__doc__
         _mc_class = mc_class
 
         @property
@@ -98,7 +102,7 @@ def get_klas_mcpdft_child_class(klas, ot, grids_level=None,
             """Evaluate and store fixed-wavefunction kLAS-PDFT energies."""
             if dump_chk:
                 raise ValueError("dump_chk is not supported for kLAS-PDFT")
-            return _kLASPDFT.compute_pdft_energy_(
+            return pdft_class.compute_pdft_energy_(
                 self,
                 mo_coeff=mo_coeff,
                 ci=ci,
