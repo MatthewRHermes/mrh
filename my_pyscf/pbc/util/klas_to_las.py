@@ -169,6 +169,13 @@ def unpack_klas(klas, *, real_tol=1e-4, energy_tol=1e-8, df_file=None):
     mf.mo_occ = np.zeros(mo.shape[1])
     mf.mo_occ[:nk * klas.ncore] = 2
     charges, spins, smults, wfnsyms = get_space_info(klas)
+    # The molecule supplies electron bookkeeping for the molecular solver.
+    # The periodic hcore, ERIs, overlap and nuclear energy are already bound.
+    charge = getattr(klas, "charge", 0)
+    if charge:
+        mf.mol.charge += charge
+        mf.mol.nelectron = 2 * nk * klas.ncore + int(klas.nelecas_sub.sum())
+        mf.mol.spin = int(spins[0].sum())
     las = LASSCF(mf, tuple(klas.ncas_sub), tuple(map(tuple, klas.nelecas_sub)),
                  ncore=nk * klas.ncore, spin_sub=smults[0].tolist())
     if klas.nroots > 1 or np.any(charges) or np.any(spins != spins[0]):

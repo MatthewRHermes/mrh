@@ -484,6 +484,15 @@ def get_grad_ci(klas, mo_coeff=None, ci=None, ugg=None,
     return gradient
 
 
+def _active_cumulant(dm2, dm1s):
+    """Subtract the spin-resolved mean-field terms from the active 2-RDM."""
+    dm1 = dm1s.sum(axis=0)
+    result = dm2 - np.multiply.outer(dm1, dm1)
+    for spin_dm in dm1s:
+        result += np.multiply.outer(spin_dm, spin_dm).transpose(0, 3, 2, 1)
+    return result
+
+
 def get_grad_orb(klas, mo_coeff=None, ci=None, h2eff_sub=None,
                  veff_kpts=None, dm1s_kpts=None, hermi=-1):
     """Evaluate the k-LASSCF orbital gradient or effective Fock matrix.
@@ -588,10 +597,9 @@ def get_grad_orb(klas, mo_coeff=None, ci=None, h2eff_sub=None,
     _check_shape(casdm2, (ncastot,) * 4, label="casdm2")
     casdm1s = klas.make_casdm1s(ci=ci)
     _check_shape(casdm1s, (2, ncastot, ncastot), label="casdm1s")
-    casdm1 = casdm1s.sum(0)
-    casdm2 -= np.multiply.outer(casdm1, casdm1)
-    casdm2 += np.multiply.outer(casdm1s[0], casdm1s[0],).transpose(0, 3, 2, 1)
-    casdm2 += np.multiply.outer(casdm1s[1], casdm1s[1],).transpose(0, 3, 2, 1)
+    # Subtract the mean field already included in the k-diagonal potential.
+    casdm1s = _cell_average_dm1s(casdm1s, nkpts)
+    casdm2 = _active_cumulant(casdm2, casdm1s)
 
     mo_act_kpts = mo_coeff[:, :, ncore:nocc]
     mo_phase = get_wannier_orbs(
@@ -867,13 +875,11 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
             self.casdm2, (self.ncastot,) * 4, label="casdm2",
         )
 
-        casdm1a, casdm1b = self.casdm1s
-        casdm1 = casdm1a + casdm1b
-        self.cascm2 = self.casdm2 - np.multiply.outer(casdm1, casdm1)
-        self.cascm2 += np.multiply.outer(casdm1a, casdm1a,).transpose(0, 3, 2, 1)
-        self.cascm2 += np.multiply.outer(casdm1b, casdm1b,).transpose(0, 3, 2, 1)
-        # _get_cascm2_kpts caches by array identity; make in-place edits fail loudly.
+        # The Wannier active-active response uses the full fragment density.
+        # The Bloch response uses the density already included by k-diagonal J/K.
+        self.cascm2 = _active_cumulant(self.casdm2, self.casdm1s)
         self.cascm2.setflags(write=False)
+        self._bloch_casdm1s = _cell_average_dm1s(self.casdm1s, self.nkpts)
 
         if dm1s_kpts is None:
             dm1s_kpts = self.las.make_rdm1s(
@@ -1059,8 +1065,12 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
         if (cached is None or source is None
                 or source[0] is not self.cascm2
                 or source[1] is not self.mo_phase):
+            cumulant = self.cascm2
+            bloch_dm1s = getattr(self, "_bloch_casdm1s", None)
+            if bloch_dm1s is not None and not np.array_equal(bloch_dm1s, self.casdm1s):
+                cumulant = _active_cumulant(self.casdm2, bloch_dm1s)
             cached = transform_casdm2_kpts(
-                self.cascm2, self.mo_phase, kconserv,
+                cumulant, self.mo_phase, kconserv,
                 kmesh=getattr(self, "kmesh", None),
             )
             self._cascm2_kpts_cache = cached
@@ -1274,9 +1284,8 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
         explicitly correlated same-fragment transition blocks. The
         inter-fragment product-state Coulomb and same-spin exchange blocks
         are differentiated explicitly before the cumulant decomposition.
-        The latter uses the stored state-averaged self.casdm1s as its
-        reference density and complements one JK response in the orbital-CI
-        Hessian action.
+        The mean-field subtraction differentiates the cell-averaged
+        density used by the k-diagonal JK response.
         """
 
         tdm1rs_one_sided = np.asarray(tdm1rs_one_sided)
@@ -1313,9 +1322,8 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
         tdm2 += tdm2.transpose(2, 3, 0, 1)
 
         # Differentiate the off-diagonal product-state blocks constructed by
-        # LASCI.make_casdm2. These terms vanish from the reference cumulant,
-        # but their 2-RDM derivatives cancel the corresponding derivative of
-        # the mean-field products below.
+        # LASCI.make_casdm2. Use the full fragment densities in these 2-RDM
+        # derivatives before subtracting the cell-averaged mean field.
         offsets = np.cumsum(np.concatenate(([0], self.ncas_sub))).astype(int)
         for ifrag in range(len(self.ncas_sub)):
             i, j = offsets[ifrag:ifrag + 2]
@@ -1375,17 +1383,19 @@ class KLASSCF_HessianOperator(molLASSCF_HessianOperator):
         tdm1s = np.einsum(
             "r,rspq->spq", weights, tdm1rs, optimize=True,
         )
-        casdm1 = self.casdm1s.sum(axis=0)
+        nkpts = len(self.ncas_sub)
+        bloch_dm1s = _cell_average_dm1s(self.casdm1s, nkpts)
+        tdm1s = _cell_average_dm1s(tdm1s, nkpts)
+        dm1 = bloch_dm1s.sum(axis=0)
         tdm1 = tdm1s.sum(axis=0)
-        tcm2 = np.array(tdm2, copy=True)
-        tcm2 -= np.multiply.outer(tdm1, casdm1)
-        tcm2 -= np.multiply.outer(casdm1, tdm1)
-        for spin in range(2):
+        tcm2 = tdm2 - np.multiply.outer(tdm1, dm1)
+        tcm2 -= np.multiply.outer(dm1, tdm1)
+        for transition_spin_dm, spin_dm in zip(tdm1s, bloch_dm1s):
             tcm2 += np.multiply.outer(
-                tdm1s[spin], self.casdm1s[spin],
+                transition_spin_dm, spin_dm,
             ).transpose(0, 3, 2, 1)
             tcm2 += np.multiply.outer(
-                self.casdm1s[spin], tdm1s[spin],
+                spin_dm, transition_spin_dm,
             ).transpose(0, 3, 2, 1)
         _check_shape(
             tcm2, (self.ncastot,) * 4,
@@ -4042,8 +4052,12 @@ class PBCLASSCFNoSymm(PBCLASCINoSymm):
 
 def kLASSCF(
         kmf, ncas, nelecas, ncore=None, spin_mult=None, kmesh=None,
-        kpts=None, trans_sym=False, ref_cell=0):
+        kpts=None, trans_sym=False, ref_cell=0, *, charge=None,
+        charged_spin=None, charged_spin_mult=None):
     """Create a periodic LASSCF macro/micro optimizer.
+
+    Charge +1 removes one active electron from ref_cell and charge -1 adds
+    one. Supply neutral per-cell occupations in nelecas.
 
     Translation-adapted response equations are not implemented, so the public
     optimizer requires ``trans_sym=False``.
@@ -4055,7 +4069,8 @@ def kLASSCF(
     klas = kLASCI(
         kmf, ncas, nelecas, ncore=ncore, spin_mult=spin_mult,
         kmesh=kmesh, kpts=kpts, trans_sym=False,
-        ref_cell=ref_cell,
+        ref_cell=ref_cell, charge=charge, charged_spin=charged_spin,
+        charged_spin_mult=charged_spin_mult,
     )
     klas.__class__ = PBCLASSCFNoSymm
     return klas
