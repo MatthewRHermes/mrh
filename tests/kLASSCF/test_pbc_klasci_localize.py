@@ -19,7 +19,9 @@ import numpy as np
 from pyscf.pbc import gto, scf
 
 from mrh.my_pyscf.pbc.mcscf import avas
-from mrh.my_pyscf.pbc.mcscf.klasci_guess import localize_init_guess
+from mrh.my_pyscf.pbc.mcscf.klasci_guess import (
+    _align_degenerate_bands, localize_init_guess,
+)
 from mrh.my_pyscf.pbc.mcscf.klasci import kLASCI
 from mrh.my_pyscf.pbc.mcscf.productstate import ImpureProductStateFCISolver
 from mrh.my_pyscf.pbc.util.orth import meta_lowdin_orbitals
@@ -34,6 +36,10 @@ from mrh.my_pyscf.pbc.util.orth import meta_lowdin_orbitals
 #         than the active-band space with a clear error.
 # Test-3: For a simple periodic Be atom, the localized active orbital should
 #         align with the orthonormal Be 2s orbital at every k-point.
+# Test-4: Degenerate pi bands give the same orbitals and fixed-CI energy for any
+#         mixing of the input orbitals, and py and pz stay separate at all k.
+# Test-5: Only degenerate bands of equal occupation are rotated, and groups
+#         without usable local orbitals are reported and left unchanged.
 
 cell = kmf = mo_coeff = klas = None
 kmesh = [2, 1, 1]
@@ -263,6 +269,63 @@ class KnownValues(unittest.TestCase):
             np.testing.assert_allclose(
                 mo_loc[k, :, nocc:], be_mo[k, :, nocc:], atol=1e-12,
             )
+
+    def test_degenerate_bands(self):
+        n2 = gto.Cell()
+        n2.a = np.diag([4.0, 10.0, 10.0])
+        n2.atom = "N 0 0 0; N 1.2 0 0"
+        n2.basis = "sto-3g"
+        n2.precision = 1e-8
+        n2.ke_cutoff = 20
+        n2.verbose = 0
+        n2.build()
+        mesh = [3, 1, 1]
+        mf = scf.KRHF(n2, kpts=n2.make_kpts(mesh, wrap_around=True)).density_fit()
+        mf.exxdiv = None
+        mf.kernel()
+        labels = ["N 2py", "N 2pz"]
+        las = kLASCI(mf, 4, (2, 2), kmesh=mesh)
+        mo = np.asarray(avas.kernel(mf, labels, minao=n2.basis)[2], dtype=complex)
+        active = slice(las.ncore, las.ncore + 4)
+        reference = las.localize_init_guess(labels, mo_coeff=mo)
+        rng = np.random.default_rng(3)
+        rotated = mo.copy()
+        for k in range(3):
+            x = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))
+            rotated[k][:, active] = mo[k][:, active] @ np.linalg.qr(x)[0]
+        actual, umat = las.localize_init_guess(labels, mo_coeff=rotated, return_umat=True)
+        np.testing.assert_allclose(actual[:, :, active], reference[:, :, active],
+                                   atol=1e-7, rtol=0)
+        np.testing.assert_allclose(rotated @ umat, actual, atol=1e-10, rtol=0)
+        # Two bands along y and two along z, in the same order at every k-point
+        weight = np.sum(abs(actual[:, n2.search_ao_label("N 2py")][:, :, active])**2, axis=1)
+        self.assertEqual(np.count_nonzero(weight[0] > .1), 2)
+        self.assertTrue(np.all((weight > .1) == (weight[0] > .1)))
+        self.assertTrue(np.all((weight > .1) | (weight < 1e-6)))
+
+        x = rng.standard_normal((6, 6)) + 1j * rng.standard_normal((6, 6))
+        x = x + x.T  # singlet
+        ci = [x / np.linalg.norm(x)] * las.nfrags
+        self.assertAlmostEqual(_fixed_ci_energy(las, actual, ci).real,
+                               _fixed_ci_energy(las, reference, ci).real, delta=1e-8)
+
+    def test_degenerate_groups(self):
+        rng = np.random.default_rng(5)
+        energies = np.array([[0., 0., 1., 1.], [0., 1., 2., 2.]])
+        occupations = np.array([[1, 1, 1, 0], [1, 1, 1, 1]])
+        x = rng.standard_normal((2, 6, 4)) + 1j * rng.standard_normal((2, 6, 4))
+        rotations, failed = _align_degenerate_bands(energies, occupations, x)
+        self.assertEqual(failed, [])
+        expected = np.zeros((2, 4, 4), dtype=bool)
+        expected[:] = np.eye(4, dtype=bool)
+        expected[0, :2, :2] = expected[1, 2:, 2:] = True
+        np.testing.assert_array_equal(abs(rotations) > 1e-12, expected)
+        np.testing.assert_allclose(rotations @ rotations.conj().transpose(0, 2, 1),
+                                   np.broadcast_to(np.eye(4), (2, 4, 4)), atol=1e-12)
+        x[0, :, :2] = 0
+        rotations, failed = _align_degenerate_bands(energies, occupations, x)
+        self.assertEqual(failed, [(0, 0, 2)])
+        np.testing.assert_array_equal(rotations[0], np.eye(4))
 
     def test_virtual_phase_alignment_preserves_wavefunction_and_rotation(self):
         fock = np.asarray(kmf.get_fock()).copy()
