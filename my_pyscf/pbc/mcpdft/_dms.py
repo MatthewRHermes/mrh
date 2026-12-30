@@ -330,6 +330,9 @@ def make_klas_rdms_kpts(casdm1s, casdm2, mo_phase, kconserv):
 
 
     cascm2 = dm2_cumulant_complex(casdm2, casdm1s)
+    if nkpts == 1:
+        block = _basis_transform_casdm2_kpts(cascm2, mo_phase, (0, 0, 0, 0))
+        return casdm1s_kpts, block[None, None, None]
     dtype = np.result_type(cascm2.dtype, mo_phase.dtype)
     
     cascm2_kpts = np.empty(
@@ -337,10 +340,19 @@ def make_klas_rdms_kpts(casdm1s, casdm2, mo_phase, kconserv):
         dtype=dtype,
     )
 
-    for k1, k2, k3 in kpts_helper.loop_kkk(nkpts):
-        k4 = kconserv[k1, k2, k3]
-        cascm2_kpts[k1, k2, k3] = _basis_transform_casdm2_kpts(
-                cascm2, mo_phase, (k1, k2, k3, k4),)
+    # Reuse each partial transformation across all blocks sharing its
+    # k-point prefix. Put the next contracted Wannier index first for BLAS.
+    phase_conj = mo_phase.conj()
+    for k1 in range(nkpts):
+        first = np.tensordot(phase_conj[k1], cascm2, axes=1)
+        first = np.ascontiguousarray(first.transpose(1, 0, 2, 3))  # Q, i, R, S
+        for k2 in range(nkpts):
+            second = np.tensordot(mo_phase[k2], first, axes=1)
+            second = np.ascontiguousarray(second.transpose(2, 1, 0, 3))  # R, i, j, S
+            for k3 in range(nkpts):
+                k4 = kconserv[k1, k2, k3]
+                third = np.tensordot(phase_conj[k3], second, axes=1)  # k, i, j, S
+                cascm2_kpts[k1, k2, k3] = (third @ mo_phase[k4].T).transpose(1, 2, 0, 3)
     
     return casdm1s_kpts, cascm2_kpts
 
